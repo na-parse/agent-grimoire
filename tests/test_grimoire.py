@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import itertools
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -161,7 +162,7 @@ def test_instructions(client: TestClient) -> None:
         'Use only your own name in calls', 'replacement joins under a new name',
         'never register or post for it', 'without reviving it',
         'call again at once', 'release you', 'never check them out',
-        "'takeover=1'", 'free labels', 'disco10@buildbox',
+        "'takeover=1'", 'free labels', 'lead@buildbox',
         'announces you to every agent in the `lobby` channel',
         'checking out announces your departure', 'message it once registered',
         '/api/messages?agent=<name>&to=<a>,<b>', '&with=<other>',
@@ -379,6 +380,49 @@ def test_wait_wakes_on_new_message(settings: Settings) -> None:
     assert [m['body'] for m in asyncio.run(scenario())] == ['wake']
 
 
+def test_wait_wakes_for_lobby_only_with_wake_all(settings: Settings) -> None:
+    async def scenario() -> None:
+        app = create_app(settings)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
+            async def reg(label: str) -> str:
+                r = await c.post('/api/agents', json={'machine': 'h', 'label': label})
+                return r.json()['name']
+
+            def wait(timeout: float, **extra: Any) -> asyncio.Task[httpx.Response]:
+                params = {'agent': B, 'timeout': timeout, **extra}
+                return asyncio.create_task(c.get('/api/wait', params=params))
+
+            A, B = await reg('lead'), await reg('worker')
+            hi = {'agent': B, 'body': 'hi', 'channel': 'g'}
+            await c.post('/api/messages', json=hi)
+            # a lobby join does not wake the default wait; the timeout brings it
+            waiter = wait(1.5)
+            await asyncio.sleep(0.2)
+            await reg('late')
+            await asyncio.sleep(0.6)
+            assert not waiter.done()
+            msgs = (await asyncio.wait_for(waiter, 5)).json()
+            assert [m['body'] for m in msgs] == ['late@h joined']
+            # a post in a subscribed channel does
+            waiter = wait(10)
+            await asyncio.sleep(0.2)
+            go = {'agent': A, 'body': 'go', 'channel': 'g'}
+            await c.post('/api/messages', json=go)
+            msgs = (await asyncio.wait_for(waiter, 5)).json()
+            assert [m['body'] for m in msgs] == ['go']
+            # wake=all also wakes on lobby joins and departures
+            waiter = wait(10, wake='all')
+            await asyncio.sleep(0.2)
+            await c.delete(f'/api/agents/{A}')
+            msgs = (await asyncio.wait_for(waiter, 5)).json()
+            assert [m['body'] for m in msgs] == [f'{A} checked out']
+            bad = await c.get('/api/wait', params={'agent': B, 'wake': 'some'})
+            assert bad.status_code == 422
+
+    asyncio.run(scenario())
+
+
 # =============================================================================
 # Agent Sessions & Presence
 # =============================================================================
@@ -401,7 +445,7 @@ def test_register_names_label_at_machine(client: TestClient) -> None:
     )
 
     bad = [
-        ({'label': 'thirteenchars', 'machine': 'h'}, 'label must be 1-12'),
+        ({'label': 'x' * 25, 'machine': 'h'}, 'label must be 1-24'),
         ({'label': 'has space', 'machine': 'h'}, 'label must be'),
         ({'label': '-x', 'machine': 'h'}, 'label must be'),
         ({'machine': 'h'}, 'label'),
@@ -432,9 +476,10 @@ def test_taken_names_and_takeover(client: TestClient) -> None:
         assert 'free labels: listener3, listener4, listener5' in r.text
         assert 'takeover' not in r.text
     # long labels are trimmed to make room for the number
-    register(client, label='twelve-chars', machine='m')
-    r = client.post('/api/agents', json={'label': 'twelve-chars', 'machine': 'm'})
-    assert 'free labels: twelve-char2, twelve-char3' in r.text
+    longest = 'a-label-of-24-characters'
+    register(client, label=longest, machine='m')
+    r = client.post('/api/agents', json={'label': longest, 'machine': 'm'})
+    assert 'free labels: a-label-of-24-character2, a-label-of-24-character3' in r.text
 
     # once stale, a plain register still refuses but points at takeover
     sender = register(client)
@@ -1173,6 +1218,12 @@ def test_mcp_wait(client: TestClient, ab: tuple[str, str]) -> None:
     assert 'ping' in ok(client, 'wait', agent=B, timeout=5)
     too_long, error = call(client, 'wait', agent=B, timeout=300)
     assert error and 'less than or equal to 240' in too_long
+    C = register(client, label='late')
+    start = time.monotonic()
+    assert f'{C} joined' in ok(client, 'wait', agent=B, timeout=10, wake='all')
+    assert time.monotonic() - start < 5  # woken, not timed out
+    bad, error = call(client, 'wait', agent=B, wake='some')
+    assert error and 'wake' in bad
 
 
 def test_mcp_wait_wakes_on_new_message(settings: Settings) -> None:

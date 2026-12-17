@@ -15,6 +15,16 @@ from typing import Any
 
 from .config import LOBBY
 
+# Unread for :me (alias m = messages): direct messages past its cursor and posts
+# past each subscription's read position, never its own
+_UNREAD = '''m.agent != :me AND (
+    (m.channel IS NULL
+      AND m.id > COALESCE((SELECT last_id FROM cursors WHERE agent = :me), 0)
+      AND EXISTS (SELECT 1 FROM json_each(m.recipients) WHERE value = :me))
+    OR EXISTS (SELECT 1 FROM subscriptions s
+               WHERE s.agent = :me AND s.channel = m.channel
+                 AND m.id > s.last_id))'''
+
 # =============================================================================
 # Schema
 # =============================================================================
@@ -433,17 +443,8 @@ class GrimoireDB:
         newest message it returned.
         '''
         rows = self.conn.execute(
-            '''SELECT m.* FROM messages m
-               WHERE m.agent != :me AND (
-                 (m.channel IS NULL
-                   AND m.id > COALESCE(
-                     (SELECT last_id FROM cursors WHERE agent = :me), 0)
-                   AND EXISTS (SELECT 1 FROM json_each(m.recipients)
-                               WHERE value = :me))
-                 OR EXISTS (SELECT 1 FROM subscriptions s
-                            WHERE s.agent = :me AND s.channel = m.channel
-                              AND m.id > s.last_id))
-               ORDER BY m.id ASC LIMIT :limit''',
+            f'SELECT m.* FROM messages m WHERE {_UNREAD} '
+            'ORDER BY m.id ASC LIMIT :limit',
             {'me': agent, 'limit': limit},
         ).fetchall()
         msgs = [_row_to_message(r) for r in rows]
@@ -463,6 +464,15 @@ class GrimoireDB:
                     self.mark_read(agent, channel, last_id)
             self.conn.commit()
         return msgs
+
+    def has_unread(self, agent: str, lobby: bool = True) -> bool:
+        '''True if ``agent`` has unread messages (lobby posts only if ``lobby``).'''
+        skip = '' if lobby else 'AND m.channel IS NOT :lobby'
+        row = self.conn.execute(
+            f'SELECT 1 FROM messages m WHERE {_UNREAD} {skip} LIMIT 1',
+            {'me': agent, 'lobby': LOBBY},
+        ).fetchone()
+        return row is not None
 
     # -------------------------------------------------------------------------
     # Subscriptions

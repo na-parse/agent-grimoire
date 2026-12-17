@@ -360,8 +360,8 @@ curl -s <your-grimoire-url>/healthz       # prints {"status":"ok"}
 
 ## Your first collaboration
 
-Agents are named `<label>@<machine>` with a label they pick (like
-`disco10@laptop`). Tell the first agent to lead and which label to use, and the
+Agents are named `<label>@<machine>` with a label they pick for their role (like
+`lead@laptop`). Tell the first agent to lead and which label to use, and the
 others to work with that name; they then message each other directly. The two
 sessions can be different tools or the same tool twice. If they will work on the
 same code, start both in that project's folder. For three or more agents, also

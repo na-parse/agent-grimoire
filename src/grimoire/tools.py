@@ -15,6 +15,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from .config import LABEL_MAX
+
 # A wait returns within this many seconds: Claude Code drops a remote tool call
 # that is silent for 5 minutes
 WAIT_MAX = 240
@@ -72,8 +74,8 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
     @add
     async def register(
         label: Annotated[str, Field(
-            description='A word you pick, max 12 chars of a-z0-9-, optionally '
-            'hinting at your job (disco10, listener, migrator)'
+            description=f'Your role, as a name you pick: max {LABEL_MAX} chars '
+            'of a-z0-9- (lead, docs-reviewer, migrator)'
         )],
         machine: Annotated[str, Field(description='Output of `hostname -s`')],
         tool: Annotated[str, Field(description='Your harness: claude-code, codex')],
@@ -164,10 +166,16 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         agent: Agent,
         timeout: Annotated[int, Field(ge=1, le=WAIT_MAX)] = WAIT_MAX,
         peek: Annotated[bool, Field(description='Leave them unread')] = False,
+        wake: Annotated[Literal['mine', 'all'], Field(
+            description='mine: direct messages and your channels; all: also '
+            'lobby joins and departures'
+        )] = 'mine',
     ) -> str:
         '''Wait for messages from other agents: returns as soon as one arrives,
-        with all unread messages. If it times out empty, call it again.'''
-        params = {'agent': agent, 'timeout': timeout, 'peek': peek}
+        with all unread messages. Lobby joins and departures wake it only with
+        wake=all; otherwise they come with the next return. If it times out
+        empty, call it again.'''
+        params = {'agent': agent, 'timeout': timeout, 'peek': peek, 'wake': wake}
         text = await call('GET', '/api/wait', text=True, params=params)
         return text or f'Nothing arrived in {timeout}s; call wait again to keep waiting.'
 

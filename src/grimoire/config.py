@@ -28,7 +28,7 @@ LARGE_FILE: int = 50 * MB
 HUGE_FILE: int = 500 * MB
 CHANNEL_RE: re.Pattern[str] = re.compile(r'^(?!\d+$)[a-z0-9][a-z0-9_.-]{0,63}$')
 # Session names are <label>@<machine>: a label the agent picks, then its host slug
-LABEL_MAX: int = 12
+LABEL_MAX: int = 24
 MACHINE_MAX: int = 32
 LABEL_RE: re.Pattern[str] = re.compile(rf'^[a-z0-9][a-z0-9-]{{0,{LABEL_MAX - 1}}}$')
 AGENT_RE: re.Pattern[str] = re.compile(

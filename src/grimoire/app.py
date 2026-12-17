@@ -328,8 +328,8 @@ class RegisterIn(BaseModel):
         v = v.strip().lower()
         if not LABEL_RE.match(v):
             raise ValueError(
-                f'label must be 1-{LABEL_MAX} chars of a-z 0-9 - (a short word '
-                'you pick, e.g. disco10 or listener)'
+                f'label must be 1-{LABEL_MAX} chars of a-z 0-9 - (a name you '
+                'pick for your role, e.g. lead or docs-reviewer)'
             )
         return v
 
@@ -814,8 +814,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agent: str,
         timeout: float = Query(60, ge=0, le=MAX_WAIT),
         peek: bool = False,
+        wake: Literal['mine', 'all'] = 'mine',
     ) -> Any:
         '''Long-poll the inbox until a message arrives or ``timeout`` elapses.
+
+        Direct messages and channel posts wake it; lobby joins and departures
+        only with ``wake=all``. Either way it returns every unread message, so
+        lobby posts come along with the next wake-up or the timeout.
 
         A client that hangs up (e.g. its command was killed) is noticed within
         ``DISCONNECT_CHECK`` seconds: its messages stay unread and it stops showing
@@ -834,7 +839,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # messages stay unread for the next call
                         raise HTTPException(503, 'server restarting; call again shortly')
                     seen = notifier.version
-                    pending = db.inbox(agent, peek=True)
+                    pending = db.has_unread(agent, lobby=wake == 'all')
                     remaining = deadline - time.monotonic()
                     if pending and woke:
                         await asyncio.sleep(BATCH_DELAY)

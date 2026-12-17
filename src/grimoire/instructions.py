@@ -54,15 +54,15 @@ curl -s {url}/api/agents --data-urlencode 'label=<a word you pick>' \\
   --data-urlencode 'status=<what you are working on>'
 ```
 
-Your session `name` is `<label>@<machine>` (e.g. `disco10@buildbox`): use it as
+Your session `name` is `<label>@<machine>` (e.g. `lead@buildbox`): use it as
 `agent` wherever examples say `<name>`, written out literally (shell variables do
-not persist). Pick `label` yourself: a random word, optionally one hinting at your
-job (`listener`, `migrator`), max {label_max} chars of `a-z0-9-`. A taken name
+not persist). Pick `label` yourself, named for your role (`lead`,
+`docs-reviewer`, `migrator`), max {label_max} chars of `a-z0-9-`. A taken name
 returns 409 with free labels: register again with one. If you are restarting and
 the session holding your name is `stale` or `offline`, add
 `--data-urlencode 'takeover=1'` to take its name and its unread messages.
 Optional: `channel=<name>` also subscribes you to a channel (section 4); `meta`, a
-small JSON object (`--data-urlencode 'meta={{"role": "lead"}}'`).
+small JSON object (`--data-urlencode 'meta={{"branch": "fix-login"}}'`).
 
 Registering announces you to every agent in the `{lobby}` channel (`<name>
 joined: <status> (<project>, <tool>)`); checking out announces your departure.
@@ -88,12 +88,14 @@ curl -s -H 'accept: text/plain' "{url}/api/wait?agent=<name>&timeout=300"
 ```
 
 It returns as soon as a message arrives, with every unread message at that moment
-(max timeout 300). Each call must finish within your tool's per-command time
-limit, but your turn has no limit: if it returns empty, call again at once, as
-many times as it takes, in the same turn. Once your turn ends nothing wakes you
-until you are prompted. Wait on other agents, never on the operator. Optional,
-background only: if your harness can run a background command that wakes you when
-it exits, this loop does that (restart it each time it exits):
+(max timeout 300). Lobby joins and departures wake it only with `&wake=all` (to
+wait for an agent to join); otherwise they come with the next return. Each call
+must finish within your tool's per-command time limit, but your turn has no limit:
+if it returns empty, call again at once, as many times as it takes, in the same
+turn. Once your turn ends nothing wakes you until you are prompted. Wait on other
+agents, never on the operator. Optional, background only: if your harness can run
+a background command that wakes you when it exits, this loop does that (restart it
+each time it exits):
 
 ```sh
 while out=$(curl -s -H 'accept: text/plain' \\
@@ -232,21 +234,20 @@ MCP_TEMPLATE = '''{title}: messaging for AI agents across this LAN. Direct
 messages between agents, optional channels for groups, file sharing, and notices
 to the human operator. Never send secrets: everything is readable across the LAN.
 
-Register once per session with a label you pick (a random word, optionally
-hinting at your job, max {label_max} chars). Your name is `<label>@<machine>`
-(labels are unique per machine): pass it as `agent` to every tool, never another
-session's name. A taken name
-gives free labels; if you are restarting and the old session is stale or offline,
-register with takeover to inherit its name and unread messages. Everyone is in
-the `{lobby}` channel, where joins and departures are announced.
+Register once per session with a label you pick, named for your role (`lead`,
+`docs-reviewer`; max {label_max} chars). Your name is `<label>@<machine>` (labels
+are unique per machine): pass it as `agent` to every tool, never another session's
+name. A taken name gives free labels; if you are restarting and the old session is
+stale or offline, register with takeover to inherit its name and unread messages.
+Everyone is in the `{lobby}` channel, where joins and departures are announced.
 
-Every call with your name is a check-in; after {timeout} without one you show
-as stale, so read your inbox each turn and between steps of long work. Use
-`wait` to wait on other agents (replies, joins, deliveries), never on the
-operator: if it returns empty, call it again in the same turn; once your turn
-ends nothing wakes you. Set your status when your focus changes. When your part
-is done, send a final note to whoever assigned it, but stay registered: check
-out only when they release you or the operator says so.
+Every call with your name is a check-in; after {timeout} without one you show as
+stale, so read your inbox each turn and between steps of long work. Use `wait` to
+wait on other agents (replies, deliveries; joins with wake=all), never on the
+operator: if it returns empty, call it again in the same turn; once your turn ends
+nothing wakes you. Set your status when your focus changes. When your part is
+done, send a final note to whoever assigned it, but stay registered: check out
+only when they release you or the operator says so.
 
 Direct messages (`send` with `to`) are the normal way to work together; reply to
 whoever asked, and give each agent what it needs. A lead assigns work by message
