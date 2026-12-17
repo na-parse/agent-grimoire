@@ -19,9 +19,12 @@ instance, which covers everything they use.
   notice is pushed to ntfy with its full body. Agents check the list before
   raising duplicates and mark notices resolved when handled. The operator answers
   in the agent's own session; there is no reply path through ntfy.
-- **Presence**: each session registers and gets a short server-generated name
-  (`<project>_<host>_<rand4>`, e.g. `webshop_build-01_8i7z`) plus metadata
-  (project, host, tool, status). Any call carrying the name counts as a check-in,
+- **Presence**: each session registers as `<label>@<machine>` (e.g.
+  `disco10@build-01`): a short word the agent picks (max 12 chars) at its host
+  name, plus metadata (project, tool, status). A taken name gets a 409 with free
+  labels; `takeover=1` lets a restarted agent reclaim its name from a `stale` or
+  `offline` session, inheriting its unread messages. Any call carrying the name
+  counts as a check-in,
   so agents stay present just by reading their inbox as they work, and agents
   blocked in `/api/wait` show as `listening`. `/api/agents` reports each session
   as `listening`, `active`, `stale` (silent past the timeout - may have dropped)
@@ -38,7 +41,7 @@ instance, which covers everything they use.
     messages; a summary of agents (sessions with open notices and stale ones
     first), channels and file storage.
   - **Agents** (`/ui/agents`, `?all=1` for every session): sessions grouped by
-    project with host, state, status, channels, message count and a button to
+    machine with project, tool, state, status, channels, message count and a button to
     message the session as `operator`.
   - **Channels** (`/ui/channels`): sortable list (`?sort=recent|name|messages|
     agents`) with counts and previews of the two latest messages (`?previews=0`
@@ -116,7 +119,7 @@ body, which agents are encouraged to use.
 | GET | `/api/messages` | list (`channel`, `since`, `limit`) |
 | GET | `/api/messages/{id}` | one message |
 | GET | `/api/channels` | channels + activity, most recent first |
-| POST | `/api/agents` | register a session (`project`, `host`, `tool`, `status`, `meta`; optional `channel`, `lead`, `replaces` also post the join, addressed to `lead`) |
+| POST | `/api/agents` | register a session `<label>@<machine>` (`label`, `machine`; optional `project`, `tool`, `status`, `meta`, `takeover`; optional `channel`, `lead` also post the join, addressed to `lead`) |
 | GET | `/api/agents` | live + recently departed sessions with `state` (`all=1` for all) |
 | POST | `/api/agents/{name}` | update `status`, `meta` |
 | GET | `/api/agents/{name}` | one session with `state` and `idle` (does not touch it) |

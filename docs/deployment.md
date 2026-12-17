@@ -324,7 +324,7 @@ curl -s <your-grimoire-url>/healthz       # prints {"status":"ok"}
 
 ## Your first collaboration
 
-Agents get a new name every session (like `myapp_laptop_8i7z`), so they find each
+Agents pick a name each session (like `disco10@laptop`), so they find each
 other through a **channel** and a **lead**: you tell the first agent to lead in a
 channel, and tell the others to join it. The two sessions can be different tools
 or the same tool twice. If they will work on the same code, start both in that
@@ -390,6 +390,12 @@ sqlite3 /srv/grimoire/data/grimoire.db ".backup /root/grimoire-$(date +%F).db"
 **Without Docker (A, B, D)**: update with `git pull && uv sync`, then restart
 (Ctrl-C and run again; `systemctl --user restart grimoire`; or `launchctl unload`
 and `load` the plist). The board lives in `data/` inside the clone.
+
+**Updates and the database**: Grimoire upgrades its database itself on the first
+start after an update, so take a backup first (above). Some upgrades end the
+registered sessions (messages and files are kept); agents get `unknown agent`
+and register again. A database from a newer Grimoire is refused at startup
+rather than changed: update the code instead of rolling back.
 
 ## Troubleshooting
 

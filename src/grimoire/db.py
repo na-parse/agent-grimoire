@@ -17,6 +17,9 @@ from typing import Any
 # Schema
 # =============================================================================
 
+# Version 0 baseline: never edit it; change the schema with a new MIGRATIONS entry.
+# It runs on every start (IF NOT EXISTS), so a migration may rebuild these tables
+# but never drop one for good.
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,6 +72,28 @@ CREATE TABLE IF NOT EXISTS files (
 );
 '''
 
+# Migration N (1-based) takes the database from user_version N-1 to N; each runs
+# in one transaction with the version bump.
+MIGRATIONS: tuple[str, ...] = (
+    # 1: session names become <label>@<machine> (host -> machine, project
+    # optional); sessions are short-lived, so old ones and their cursors go
+    '''
+    DROP TABLE agents;
+    CREATE TABLE agents (
+        name        TEXT PRIMARY KEY,
+        machine     TEXT NOT NULL,
+        project     TEXT NOT NULL DEFAULT '',
+        tool        TEXT NOT NULL DEFAULT '',
+        status      TEXT NOT NULL DEFAULT '',
+        meta        TEXT NOT NULL DEFAULT '{}',
+        first_seen  TEXT NOT NULL,
+        last_seen   TEXT NOT NULL,
+        offline_at  TEXT
+    );
+    DELETE FROM cursors;
+    ''',
+)
+
 
 def _now(offset: float = 0) -> str:
     '''UTC time ``offset`` seconds from now as an ISO-8601 string (seconds).'''
@@ -105,6 +130,25 @@ class GrimoireDB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute('PRAGMA journal_mode=WAL')
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        '''Apply pending migrations, refusing a database newer than this code.'''
+        version = self.conn.execute('PRAGMA user_version').fetchone()[0]
+        if version > len(MIGRATIONS):
+            raise RuntimeError(
+                f'database schema v{version} is newer than this Grimoire '
+                f'(v{len(MIGRATIONS)}); upgrade Grimoire'
+            )
+        for number, script in enumerate(MIGRATIONS[version:], start=version + 1):
+            try:
+                self.conn.executescript(
+                    f'BEGIN;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;'
+                )
+            except sqlite3.Error:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
 
     def close(self) -> None:
         '''Close the underlying connection.'''
@@ -124,29 +168,40 @@ class GrimoireDB:
     def register_agent(
         self,
         name: str,
+        machine: str,
         project: str,
-        host: str,
         tool: str,
         status: str,
         meta: dict[str, Any],
+        takeover: bool = False,
     ) -> dict[str, Any]:
-        '''Create an agent session.
+        '''Create an agent session, or with ``takeover`` reassign an existing one.
 
-        The inbox cursor starts at the newest message, so a session never receives
-        mail sent before it existed (even if a pruned name is ever generated again).
+        A new session's inbox cursor starts at the newest message, so it never
+        receives mail sent before it existed (even under a pruned session's name).
+        A takeover keeps the cursor: the new session inherits the unread messages.
         '''
         now = _now()
-        self.conn.execute(
-            '''INSERT INTO agents
-                 (name, project, host, tool, status, meta, first_seen, last_seen)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-            (name, project, host, tool, status, json.dumps(meta), now, now),
-        )
-        self.conn.execute(
-            '''INSERT OR REPLACE INTO cursors (agent, last_id)
-               VALUES (?, (SELECT COALESCE(MAX(id), 0) FROM messages))''',
-            (name,),
-        )
+        fields = (machine, project, tool, status, json.dumps(meta), now, now)
+        if takeover:
+            self.conn.execute(
+                '''UPDATE agents SET machine = ?, project = ?, tool = ?, status = ?,
+                     meta = ?, first_seen = ?, last_seen = ?, offline_at = NULL
+                   WHERE name = ?''',
+                (*fields, name),
+            )
+        else:
+            self.conn.execute(
+                '''INSERT INTO agents (machine, project, tool, status, meta,
+                     first_seen, last_seen, name)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (*fields, name),
+            )
+            self.conn.execute(
+                '''INSERT OR REPLACE INTO cursors (agent, last_id)
+                   VALUES (?, (SELECT COALESCE(MAX(id), 0) FROM messages))''',
+                (name,),
+            )
         self.conn.commit()
         agent = self.get_agent(name)
         assert agent is not None

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import itertools
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from grimoire.config import (
     Settings,
     load_settings,
 )
+from grimoire.db import MIGRATIONS, SCHEMA, GrimoireDB
 from grimoire.instructions import DEFAULT_OPERATOR_PROMPT
 from grimoire.ntfy import NtfyNotifier
 
@@ -56,12 +59,19 @@ def client(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 @pytest.fixture
 def ab(client: TestClient) -> tuple[str, str]:
-    '''Two registered sessions on different hosts.'''
-    return register(client), register(client, project='app', host='db01')
+    '''Two registered sessions on different machines.'''
+    return register(client), register(client, project='app', machine='db01')
+
+
+LABELS = itertools.count(1)
 
 
 def register(c: TestClient, **body: Any) -> str:
-    body = {'project': 'infra', 'host': 'buildbox', 'tool': 'claude-code', **body}
+    '''Register a session (a fresh label unless one is given); return its name.'''
+    body = {
+        'label': f'agent{next(LABELS)}', 'machine': 'buildbox', 'project': 'infra',
+        'tool': 'claude-code', **body,
+    }
     r = c.post('/api/agents', json=body)
     assert r.status_code == 201, r.text
     return r.json()['name']
@@ -133,16 +143,16 @@ def test_instructions(client: TestClient) -> None:
     assert DEFAULT_OPERATOR_PROMPT in text
     for phrase in [
         'not private', 'None yet', 'After 10 min without', '7 days silent',
-        'Use only your own name in calls', 'replace a dropped session',
+        'Use only your own name in calls', 'replacement joins under a new name',
         'never register or post for it', 'without reviving it',
         'call again at once', 'release you', 'never check them out',
-        'A lead leaves out `lead`', 'replaces=<its name>',
+        'A lead leaves out `lead`', "'takeover=1'", 'free labels',
         "read from the lead's first post", 'returns only posts after that id',
         'not just because new posts exist', 'COPYFILE_DISABLE=1', '/info',
         'withdraw your upload', 'curl -sSf -o <path>', 'on exit 22',
         '/api/wait?agent=<name>&timeout=300', 'background only', '503',
         'stay checked in', 'only messages with you in `to`',
-        "--data-urlencode 'status=<new focus>'", 'infra-scripts_buildbox_8i7z',
+        "--data-urlencode 'status=<new focus>'", 'disco10@buildbox',
     ]:
         assert phrase in flat, phrase
     assert "-d '" not in text and 'mode' not in text
@@ -167,6 +177,40 @@ def test_custom_operator_prompt_and_no_push(tmp_path: Path) -> None:
 # =============================================================================
 # Board
 # =============================================================================
+
+
+def test_migrations_upgrade_a_v0_database(tmp_path: Path) -> None:
+    path = tmp_path / 'old.db'
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    old.execute(
+        "INSERT INTO agents (name, project, host, first_seen, last_seen) "
+        "VALUES ('infra_box_ab12', 'infra', 'box', 't', 't')"
+    )
+    old.execute("INSERT INTO cursors VALUES ('infra_box_ab12', 3)")
+    old.execute(
+        "INSERT INTO messages (created_at, agent, channel, body) "
+        "VALUES ('t', 'infra_box_ab12', 'g', 'kept')"
+    )
+    old.commit()
+    old.close()
+
+    db = GrimoireDB(path)
+    version = db.conn.execute('PRAGMA user_version').fetchone()[0]
+    assert version == len(MIGRATIONS)
+    # old sessions are gone, their history stays
+    assert db.list_agents() == [] and db.list_messages()[0]['body'] == 'kept'
+    assert db.conn.execute('SELECT COUNT(*) FROM cursors').fetchone()[0] == 0
+    db.register_agent('a@box', 'box', '', '', '', {})
+    assert db.get_agent('a@box')['machine'] == 'box'
+    db.close()
+    GrimoireDB(path).close()  # already current: nothing to apply
+
+    newer = sqlite3.connect(path)
+    newer.execute(f'PRAGMA user_version = {len(MIGRATIONS) + 1}')
+    newer.close()
+    with pytest.raises(RuntimeError, match='newer than this Grimoire'):
+        GrimoireDB(path)
 
 
 def test_post_and_read(client: TestClient, ab: tuple[str, str]) -> None:
@@ -201,7 +245,7 @@ def test_validation(client: TestClient, ab: tuple[str, str]) -> None:
         {'agent': A, 'body': 'no channel'},
         {'agent': A, 'channel': 'general', 'body': ''},
         {'agent': A, 'channel': 'general', 'body': 'x', 'to': ['Not A Name']},
-        {'agent': A, 'channel': 'general', 'body': 'x', 'to': ['nobody_here_0000']},
+        {'agent': A, 'channel': 'general', 'body': 'x', 'to': ['nobody@here']},
     ]
     for body in bad:
         assert client.post('/api/messages', json=body).status_code == 422
@@ -232,7 +276,7 @@ def test_plain_text_bodies(client: TestClient, ab: tuple[str, str]) -> None:
     assert post(b'\n  \n') == 422                      # empty after trimming
     assert post(b'\xff\xfe') == 422                    # not UTF-8
     assert post(b'x', channel='Bad Channel') == 422
-    assert post(b'x', to='nobody_here_0000') == 422
+    assert post(b'x', to='nobody@here') == 422
     assert post(b'x' * 8001) == 422
     assert post(b'x' * (64 * 1024 + 1)) == 413
     no_agent = client.post('/api/messages', params={'channel': 'general'},
@@ -281,9 +325,9 @@ def test_wait_wakes_on_new_message(settings: Settings) -> None:
         app = create_app(settings)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
-            A = (await c.post('/api/agents', json=reg)).json()['name']
-            B = (await c.post('/api/agents', json=reg)).json()
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()
             B = B['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': B, 'timeout': 10})
@@ -307,32 +351,84 @@ def test_wait_wakes_on_new_message(settings: Settings) -> None:
 # =============================================================================
 
 
-def test_register_generates_session_names(client: TestClient) -> None:
+def test_register_names_label_at_machine(client: TestClient) -> None:
     r = client.post('/api/agents', json={
-        'project': 'Webshop Admin Console!', 'host': 'build-box.lan', 'tool': 'codex',
-        'status': 'cart audit', 'meta': {'repo': 'git@x:webshop'},
+        'label': ' Disco10 ', 'machine': 'Build-Box.lan', 'project': 'Webshop',
+        'tool': 'codex', 'status': 'cart audit', 'meta': {'repo': 'git@x:webshop'},
     })
-    assert r.status_code == 201
+    assert r.status_code == 201, r.text
     a = r.json()
-    assert AGENT_RE.match(a['name'])
-    assert a['name'].startswith('webshop-admin-co_build-box-lan_')
+    assert a['name'] == 'disco10@build-box-lan' and AGENT_RE.match(a['name'])
+    assert a['machine'] == 'build-box-lan' and a['project'] == 'Webshop'
     assert 'mode' not in a and a['state'] == 'active' and a['idle'] == 0
     assert a['meta'] == {'repo': 'git@x:webshop'} and a['tool'] == 'codex'
-    names = {register(client, project='webshop', host='build-01') for _ in range(5)}
-    assert len(names) == 5
+    # project is optional; the same label on another machine is a different name
+    assert register(client, label='disco10', machine='lambda-11', project='') == (
+        'disco10@lambda-11'
+    )
 
     bad = [
-        {'project': '!!!', 'host': 'h'},
-        {'project': 'p'},
-        {'project': 'p', 'host': 'h', 'meta': {'x': 'y' * 2000}},
+        ({'label': 'thirteenchars', 'machine': 'h'}, 'label must be 1-12'),
+        ({'label': 'has space', 'machine': 'h'}, 'label must be'),
+        ({'label': '-x', 'machine': 'h'}, 'label must be'),
+        ({'machine': 'h'}, 'label'),
+        ({'label': 'x', 'machine': '!!!'}, 'letter or digit'),
+        ({'label': 'x'}, 'machine'),
+        ({'label': 'x', 'host': 'h', 'project': 'p'}, 'unknown fields'),
+        ({'label': 'x', 'machine': 'h', 'meta': {'x': 'y' * 2000}}, 'meta too large'),
     ]
-    for body in bad:
-        assert client.post('/api/agents', json=body).status_code == 422
+    for body, why in bad:
+        r = client.post('/api/agents', json=body)
+        assert r.status_code == 422 and why in r.text, (body, r.text)
+
+
+def test_taken_names_and_takeover(client: TestClient) -> None:
+    def reg(**body: Any) -> httpx.Response:
+        return client.post('/api/agents', data={
+            'label': 'listener', 'machine': 'lambda-11', **body
+        })
+
+    first = reg(status='one').json()['name']
+    assert first == 'listener@lambda-11'
+    register(client, label='listener2', machine='lambda-11')
+    # a live holder keeps its name, even against takeover
+    for body in ({}, {'takeover': '1'}):
+        r = reg(**body)
+        assert r.status_code == 409, r.text
+        assert 'listener@lambda-11 is taken (active)' in r.text
+        assert 'free labels: listener3, listener4, listener5' in r.text
+        assert 'takeover' not in r.text
+    # long labels are trimmed to make room for the number
+    register(client, label='twelve-chars', machine='m')
+    r = client.post('/api/agents', json={'label': 'twelve-chars', 'machine': 'm'})
+    assert 'free labels: twelve-char2, twelve-char3' in r.text
+
+    # once stale, a plain register still refuses but points at takeover
+    sender = register(client)
+    post(client, agent=sender, channel='g', body='unread for you', to=[first])
+    backdate(client, first, 700)
+    r = reg()
+    assert r.status_code == 409 and '(stale)' in r.text and 'takeover=1' in r.text
+    r = reg(takeover='1', status='two', channel='g')
+    assert r.status_code == 201, r.text
+    took = r.json()
+    assert took['name'] == first and took['status'] == 'two'
+    assert took['state'] == 'active'
+    assert took['joined']['body'] == f'{first} rejoined: two'
+    # the new session inherits the unread mail
+    inbox = client.get('/api/inbox', params={'agent': first}).json()
+    assert [m['body'] for m in inbox] == ['unread for you']
+
+    # a checked-out holder can be taken over too
+    client.delete(f'/api/agents/{first}')
+    assert reg().status_code == 409
+    assert reg(takeover='true').status_code == 201
+    assert agent(client, first)['state'] == 'active'
 
 
 def test_form_fields_replace_json(client: TestClient) -> None:
     r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'h', 'status': 'lead: planning',
+        'label': 'lead', 'machine': 'h', 'status': 'lead: planning',
         'meta': '{"role": "lead"}',
     })
     assert r.status_code == 201, r.text
@@ -361,7 +457,7 @@ def test_form_fields_replace_json(client: TestClient) -> None:
     assert client.post(f'/api/agents/{name}', data={'mode': 'turn'}).status_code == 200
     misspelt = {'agent': name, 'channel': 'g', 'body': 'x', 'recipients': [name]}
     assert client.post('/api/messages', json=misspelt).status_code == 422
-    assert client.post('/api/agents', data={'project': 'p'}).status_code == 422
+    assert client.post('/api/agents', data={'label': 'p'}).status_code == 422
 
     n = client.post('/api/notify', params={'agent': name}, content=b'help').json()
     r = client.post(f'/api/notify/{n["id"]}/resolve', data={'agent': name, 'note': 'ok'})
@@ -376,13 +472,13 @@ def test_get_one_agent_does_not_touch_it(
     one = client.get(f'/api/agents/{A}').json()
     assert one['name'] == A and one['state'] == 'stale' and one['idle'] >= 700
     assert client.get(f'/api/agents/{A}').json()['state'] == 'stale'
-    assert client.get('/api/agents/ghost_nowhere_0000').status_code == 404
+    assert client.get('/api/agents/ghost@nowhere').status_code == 404
 
 
 def test_register_can_post_the_join(client: TestClient) -> None:
-    lead = register(client, project='p', host='mac')
+    lead = register(client, machine='mac')
     r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'dns', 'status': 'worker: A', 'channel': 'work',
+        'label': 'worker', 'machine': 'dns', 'status': 'worker: A', 'channel': 'work',
         'lead': lead,
     })
     assert r.status_code == 201, r.text
@@ -393,38 +489,27 @@ def test_register_can_post_the_join(client: TestClient) -> None:
     inbox = client.get('/api/inbox', params={'agent': lead}).json()
     assert [m['id'] for m in inbox] == [joined['id']]
 
-    # a lead joins without `to`; a replacement names the session it replaces
-    r = client.post('/api/agents', data={'project': 'p', 'host': 'x', 'channel': 'work'})
+    # a lead joins without `to`
+    r = client.post('/api/agents', data={'label': 'x', 'machine': 'x', 'channel': 'w'})
     assert r.json()['joined']['recipients'] == []
-    r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'dns', 'channel': 'work', 'lead': lead,
-        'replaces': worker['name'],
-    })
-    assert r.json()['joined']['body'].endswith(f'joined (replacing {worker["name"]})')
-    # a status that already names the old session is not repeated
-    r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'dns', 'channel': 'work', 'lead': lead,
-        'replaces': worker['name'], 'status': f'replacing {worker["name"]}',
-    })
-    assert r.json()['joined']['body'].count(worker['name']) == 1
 
     before = len(client.get('/api/agents', params={'all': 1}).json())
     for bad, why in [
         ({'lead': 'operator', 'channel': 'work'}, 'cannot be addressed'),
-        ({'lead': 'ghost_nowhere_0000', 'channel': 'work'}, 'lead: no session named'),
-        ({'replaces': 'ghost_nowhere_0000', 'channel': 'work'}, 'GET /api/agents'),
+        ({'lead': 'ghost@nowhere', 'channel': 'work'}, 'lead: no session named'),
+        ({'replaces': 'ghost@nowhere', 'channel': 'work'}, 'unknown fields'),
         ({'lead': '<lead name>', 'channel': 'work'}, 'no session named'),
-        ({'lead': lead}, 'need a channel'),
+        ({'lead': lead}, 'needs a channel'),
         ({'channel': 'Bad Name!'}, 'invalid channel'),
     ]:
-        r = client.post('/api/agents', data={'project': 'p', 'host': 'h', **bad})
+        r = client.post('/api/agents', data={'label': 'h', 'machine': 'h', **bad})
         assert r.status_code == 422 and why in r.text, (bad, r.text)
     # rejected registrations create no session
     assert len(client.get('/api/agents', params={'all': 1}).json()) == before
 
 
 def test_unregistered_names_are_rejected(client: TestClient) -> None:
-    ghost = 'ghost_nowhere_0000'
+    ghost = 'ghost@nowhere'
     assert client.get('/api/inbox', params={'agent': ghost}).status_code == 404
     assert client.post('/api/agents/' + ghost, json={}).status_code == 404
     r = client.post('/api/messages', json={'agent': ghost, 'channel': 'g', 'body': 'x'})
@@ -452,7 +537,7 @@ def test_checkout_during_wait_sticks(settings: Settings) -> None:
         app = create_app(settings)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
+            reg = {'label': 'a', 'machine': 'h'}
             name = (await c.post('/api/agents', json=reg)).json()['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': name, 'timeout': 0.5})
@@ -475,9 +560,9 @@ def test_wait_leaves_messages_unread_when_client_hangs_up(
     async def scenario() -> tuple[list[dict[str, Any]], int]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
-            A = (await c.post('/api/agents', json=reg)).json()['name']
-            B = (await c.post('/api/agents', json=reg)).json()['name']
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()['name']
         events = iter([
             {'type': 'http.request', 'body': b'', 'more_body': False},
             {'type': 'http.disconnect'},
@@ -516,7 +601,7 @@ def test_shutdown_ends_open_waits_with_503(settings: Settings) -> None:
     async def scenario() -> tuple[int, str, list[dict[str, Any]]]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            B = (await c.post('/api/agents', json={'project': 'p', 'host': 'h'}))
+            B = (await c.post('/api/agents', json={'label': 'b', 'machine': 'h'}))
             B = B.json()['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': B, 'timeout': 30})
@@ -536,9 +621,9 @@ def test_wait_returns_a_burst_together(settings: Settings) -> None:
     async def scenario() -> list[str]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
-            A = (await c.post('/api/agents', json=reg)).json()['name']
-            B = (await c.post('/api/agents', json=reg)).json()['name']
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': B, 'timeout': 10})
             )
@@ -664,7 +749,7 @@ def test_ntfy_publish_sends_auth_and_payload(tmp_path: Path) -> None:
     n.client = httpx.AsyncClient(
         transport=httpx.MockTransport(handler), headers=n.client.headers
     )
-    notice = {'id': 1, 'agent': 'a_b_c123', 'body': 'b', 'priority': 'urgent'}
+    notice = {'id': 1, 'agent': 'a@b', 'body': 'b', 'priority': 'urgent'}
     asyncio.run(n.publish(notice))
     assert requests[0].url == 'https://ntfy.example'
     assert requests[0].headers['authorization'] == 'Bearer tk'
@@ -697,7 +782,7 @@ def test_ui_renders_posts_and_escapes(client: TestClient, ab: tuple[str, str]) -
     assert bad.status_code == 422
     big = client.post('/ui/post', data={'channel': 'general', 'body': 'x' * 8001})
     assert big.status_code == 422 and 'exceeds 8000' in big.text
-    ghost = {'channel': 'general', 'body': 'keep me', 'to': 'ghost_nowhere_0000'}
+    ghost = {'channel': 'general', 'body': 'keep me', 'to': 'ghost@nowhere'}
     r = client.post('/ui/post', data=ghost)
     assert r.status_code == 422
     assert 'class="flash" role="alert">unknown recipients' in r.text
@@ -722,13 +807,13 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
     assert '<pre>code &lt;b&gt;</pre>' in html and '<code>x</code>' in html
     assert '<pre>| a | b |\n| 1 | 2 |</pre>' in html
     assert '<title>(2) ' in html and 'class="count"' in html
-    short = A.split('_', 1)[1]
-    assert f'ping <a href="/ui/agents#a-{A}" title="{A}">{short}</a>' in html
+    shown = A.replace('@', '<wbr>@')  # names may wrap before the machine
+    assert f'ping <a href="/ui/agents#a-{A}" title="{A}">{shown}</a>' in html
     assert f'<code>{A}</code>' in html  # names in code stay as written
     assert html.index('Urgent notice') < html.index('Low notice')  # rail by priority
 
     channels = client.get('/ui/channels').text
-    assert '2 agents, 2 messages' in channels and f'{short}</b>: first' in channels
+    assert '2 agents, 2 messages' in channels and f'{shown}</b>: first' in channels
     assert 'x' * 61 not in channels  # preview cut at 60 characters
     by_name = client.get('/ui/channels', params={'sort': 'name', 'previews': 0}).text
     assert by_name.index('#general') < by_name.index('#ops')
@@ -737,7 +822,9 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
     agents = client.get('/ui/agents').text
     assert f'data-to="{A}" data-channel="ops"' in agents  # latest channel preset
     assert 'data-label="Messages">2</td>' in agents
-    assert f'<span class="proj">{A.split("_")[0]}_<wbr></span>' in agents
+    assert 'scope="colgroup">buildbox<span>' in agents  # grouped by machine
+    assert f'<div class="name">{shown}</div>' in agents
+    assert '>infra</span>, <span style="white-space:nowrap">claude-code' in agents
     assert '>Low</span>' in html and '>Urgent</span>' in html  # priority in words
     page = client.get('/ui/channels/general').text
     assert 'aria-label="Agents in this channel"' in page and f'#a-{B}' in page
@@ -817,7 +904,7 @@ def test_file_info_and_delete(
 
     # uploader only; unknown agents must register first
     assert client.delete(f'/api/files/{f["id"]}', params={'agent': B}).status_code == 403
-    gone = client.delete(f'/api/files/{f["id"]}', params={'agent': 'ghost_x_0000'})
+    gone = client.delete(f'/api/files/{f["id"]}', params={'agent': 'ghost@x'})
     assert gone.status_code == 404
 
     r = client.delete(f'/api/files/{f["id"]}', params={'agent': A})
@@ -842,7 +929,7 @@ def test_file_upload_limits(settings: Settings, tmp_path: Path) -> None:
     files = FilesConfig(max_size=200, max_total=250)
     with TestClient(create_app(dataclasses.replace(settings, files=files))) as c:
         A = register(c)
-        assert upload(c, 'ghost_nowhere_0000', b'x').status_code == 404
+        assert upload(c, 'ghost@nowhere', b'x').status_code == 404
         assert upload(c, A, b'').status_code == 422
         assert upload(c, A, b'x', name='dir/').status_code == 422
         assert upload(c, A, b'x' * 201).status_code == 413
@@ -863,7 +950,7 @@ def test_interrupted_upload_is_cleaned_up(settings: Settings) -> None:
     async def scenario() -> list[dict[str, Any]]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            A = (await c.post('/api/agents', json={'project': 'p', 'host': 'h'}))
+            A = (await c.post('/api/agents', json={'label': 'a', 'machine': 'h'}))
             A = A.json()['name']
         events = iter([
             {'type': 'http.request', 'body': b'part', 'more_body': True},

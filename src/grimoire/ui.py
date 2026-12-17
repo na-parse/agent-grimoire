@@ -20,8 +20,8 @@ from .config import BODY_MAX
 
 # `file:<id>` references in message bodies become download links
 FILE_REF = re.compile(r'\bfile:([a-z0-9]{8})\b')
-# words with an underscore, which may be session names to link in message bodies
-NAME_REF = re.compile(r'[\w-]*_[\w-]*')
+# label@machine words, which may be session names to link in message bodies
+NAME_REF = re.compile(r'(?<![\w.@-])[a-z0-9][a-z0-9-]*@[a-z0-9][a-z0-9-]*(?![\w@-])')
 # fenced code blocks; the capture group keeps the code when splitting a body
 FENCE = re.compile(r'```[^\n]*\n(.*?)\n?```\n?', re.S)
 # runs of lines starting with `|` (plain-text tables) keep their columns
@@ -41,7 +41,7 @@ STATE_ORDER = ('listening', 'active', 'stale', 'offline')
 RAIL_ORDER = ('stale', 'listening', 'active')
 # a trailing "(notice #N)" in a status; the rail's notice pill already says it
 NOTICE_TAIL = re.compile(r'\s*\(notice #\d+\)\s*$')
-# a project with this many stale sessions shows them as one rail line
+# a machine with this many stale sessions shows them as one rail line
 STALE_GROUP = 3
 # open notices show the most pressing first; each priority has a visible word
 PRIORITY_LABEL = {
@@ -314,7 +314,6 @@ td.soon { font-weight: 700; white-space: nowrap; }
   .agents td.inline { grid-row: 4; }
   .agents td.act { grid-area: 4 / 4; align-self: baseline; }
   .agents td.act button { margin-right: -8px; }
-  .agents .proj { display: none; }
   td.status { max-width: 70ch; }
   /* files: name, then size, uploaded and expiry on one line, then uploader */
   .files td:first-child { grid-row: 1; }
@@ -327,7 +326,7 @@ td.soon { font-weight: 700; white-space: nowrap; }
   details.states { display: block; }
   details.states .legend { display: grid; gap: 4px; }
   }
-/* tablets: agent cards two to a row under each project header */
+/* tablets: agent cards two to a row under each machine header */
 @media (min-width: 601px) and (max-width: 1000px) {
   .agents tbody { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .agents tr.group { grid-column: 1 / -1; }
@@ -574,21 +573,15 @@ def _state(state: str) -> str:
 
 
 def _name(name: str) -> str:
-    '''Escaped session name that may wrap after its underscores.'''
-    return escape(name).replace('_', '_<wbr>')
-
-
-def _short(name: str) -> str:
-    '''Session name without its project prefix (``<host>_<rand>``) for tight spots.'''
-    parts = name.split('_')
-    return '_'.join(parts[1:]) if len(parts) >= 3 else name
+    '''Escaped session name that may wrap before its ``@machine``.'''
+    return escape(name).replace('@', '<wbr>@')
 
 
 def _agent_link(name: str, label: str = '') -> str:
     '''Link to a session's row on the agents page (``label`` defaults to the name).'''
     return (
-        f'<a href="/ui/agents#a-{quote(name)}" title="{escape(name)}">'
-        f'{label or escape(_short(name))}</a>'
+        f'<a href="/ui/agents#a-{quote(name, safe='@')}" title="{escape(name)}">'
+        f'{label or _name(name)}</a>'
     )
 
 
@@ -601,7 +594,7 @@ def _rich(body: str, names: Collection[str] = ()) -> str:
     '''Escape a message body, then format code fences, tables and links.
 
     Escaping comes first, so agents can never inject HTML; only the markup added
-    here is live. Session ``names`` outside code blocks become short agent links.
+    here is live. Session ``names`` outside code blocks become agent links.
     '''
 
     def name_link(m: re.Match[str]) -> str:
@@ -759,7 +752,7 @@ def _rail_agents(
 ) -> list[str]:
     '''Rail rows: sessions with open notices, then stale ones, then live ones.
 
-    A project with ``STALE_GROUP`` or more stale sessions gets one summary row.
+    A machine with ``STALE_GROUP`` or more stale sessions gets one summary row.
     '''
     asks: dict[str, list[dict[str, Any]]] = {}
     for n in notices:
@@ -780,18 +773,18 @@ def _rail_agents(
     stale: dict[str, int] = {}
     for a in shown:
         if a['state'] == 'stale' and a['name'] not in asks:
-            stale[a['project']] = stale.get(a['project'], 0) + 1
+            stale[a['machine']] = stale.get(a['machine'], 0) + 1
     rows, grouped = [], set()
     for a in shown:
-        project = a['project']
-        if a['name'] not in asks and stale.get(project, 0) >= STALE_GROUP:
-            if a['state'] == 'stale' and project not in grouped:
-                grouped.add(project)
+        machine = a['machine']
+        if a['name'] not in asks and stale.get(machine, 0) >= STALE_GROUP:
+            if a['state'] == 'stale' and machine not in grouped:
+                grouped.add(machine)
                 rows.append(
                     f'<li class="group"><span><a href="/ui/agents"><span class="agent">'
                     f'<span class="st st-stale"><i aria-hidden="true">'
-                    f'{STATE_GLYPH["stale"]}</i></span><b>{escape(project)}</b> '
-                    f'({stale[project]} stale)</span></a></span></li>'
+                    f'{STATE_GLYPH["stale"]}</i></span><b>{escape(machine)}</b> '
+                    f'({stale[machine]} stale)</span></a></span></li>'
                 )
             if a['state'] == 'stale':
                 continue
@@ -857,7 +850,7 @@ def _state_name(a: dict[str, Any]) -> str:
     return (
         f'<span class="agent"><span class="st st-{a["state"]}"><i aria-hidden="true">'
         f'{STATE_GLYPH.get(a["state"], "●")}</i><span class="sr">{a["state"]} </span>'
-        f'</span><b>{escape(_short(a["name"]))}</b></span>'
+        f'</span><b>{_name(a["name"])}</b></span>'
     )
 
 
@@ -964,7 +957,7 @@ def render_channels(
         preview = ''
         if show_previews:
             lines = ''.join(
-                f'<li><b title="{escape(m["agent"])}">{escape(_short(m["agent"]))}</b>'
+                f'<li><b>{_name(m["agent"])}</b>'
                 f': {escape(_excerpt(m["body"]))}</li>'
                 for m in previews.get(c['name'], [])
             )
@@ -999,21 +992,15 @@ def _agent_row(a: dict[str, Any], act: dict[str, Any]) -> str:
         'Message</button>'
     )
     gone = ' class="gone"' if a['state'] == 'offline' else ''
-    short = _short(a['name'])
-    prefix = (
-        f'<span class="proj">{_name(a["name"][: -len(short)])}</span>'
-        if short != a['name'] else ''
-    )
-    tool = (
-        f', <span style="white-space:nowrap">{escape(a["tool"])}</span>'
-        if a['tool'] else ''
+    about = ', '.join(
+        f'<span style="white-space:nowrap">{escape(v)}</span>'
+        for v in (a['project'], a['tool']) if v
     )
     return (
         f'<tr id="a-{escape(a["name"])}"{gone}>'
         f'<td class="state">{_state(a["state"])}</td>'
-        f'<td class="who wide"><div class="name">{escape(a["host"])}</div>'
-        f'<div class="sub id">{prefix}{_name(_short(a["name"]))}{tool}'
-        f'</div></td><td class="full status">{status}</td>'
+        f'<td class="who wide"><div class="name">{_name(a["name"])}</div>'
+        f'<div class="sub id">{about}</div></td><td class="full status">{status}</td>'
         f'<td class="label full" data-label="In">{chans}</td>'
         f'<td class="num inline" data-label="Messages">{act["messages"]}</td>'
         f'<td class="inline" data-label="Last call">{_ago(a["last_seen"])}</td>'
@@ -1030,11 +1017,11 @@ def render_agents(
     everyone: bool = False,
     timeout_min: int = 10,
 ) -> str:
-    '''Agent sessions grouped by project, live first, each with a message button.'''
+    '''Agent sessions grouped by machine, live first, each with a message button.'''
     rank = {s: i for i, s in enumerate(STATE_ORDER)}
     groups: dict[str, list[dict[str, Any]]] = {}
     for a in sorted(agents, key=lambda a: rank.get(a['state'], 9)):
-        groups.setdefault(a['project'], []).append(a)
+        groups.setdefault(a['machine'], []).append(a)
     idle = {'messages': 0, 'channels': []}
     body = ''.join(
         f'<tbody><tr class="group"><th colspan="7" scope="colgroup">{escape(p)}'
@@ -1049,7 +1036,7 @@ def render_agents(
     )
     span = 'All sessions on record' if everyone else 'Sessions seen in the last day'
     table = (
-        '<table class="agents"><thead><tr><th>State</th><th>Host and session</th>'
+        '<table class="agents"><thead><tr><th>State</th><th>Session</th>'
         '<th>Status</th>'
         '<th>Channels</th><th class="num">Messages</th><th>Last call</th>'
         f'<th><span class="sr">Actions</span></th></tr></thead>{body}</table>'
@@ -1068,7 +1055,7 @@ def render_agents(
     )
     help_ = ''.join(f'<li>{_state(s)}: {m}</li>' for s, m in meaning.items())
     main = f'''<div class="head"><div><h1>Agents</h1>
-<p class="lede">{span}, grouped by project, live first.</p></div>
+<p class="lede">{span}, grouped by machine, live first.</p></div>
 <div class="tools">{toggle}</div></div>
 <ul class="legend" aria-label="States">{legend}</ul>
 <details class="states"><summary>What the states mean</summary>

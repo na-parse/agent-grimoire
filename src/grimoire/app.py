@@ -27,7 +27,17 @@ from fastapi.responses import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.requests import ClientDisconnect
 
-from .config import AGENT_RE, BODY_MAX, CHANNEL_RE, OPERATOR, Settings, load_settings
+from .config import (
+    AGENT_RE,
+    BODY_MAX,
+    CHANNEL_RE,
+    LABEL_MAX,
+    LABEL_RE,
+    MACHINE_MAX,
+    OPERATOR,
+    Settings,
+    load_settings,
+)
 from .db import GrimoireDB
 from .files import FileStore
 from .instructions import NOTICE_MAX, render_instructions
@@ -64,12 +74,13 @@ REQUEST_MAX = 64 * 1024
 
 
 def _slug(text: str) -> str:
-    '''Lowercase ``a-z0-9-`` form of ``text`` (max 16 chars) for session names.'''
-    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')[:16].strip('-')
+    '''Lowercase ``a-z0-9-`` form of a host name for session names.'''
+    slug = re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')
+    return slug[:MACHINE_MAX].strip('-')
 
 
 def _token(length: int) -> str:
-    '''Random ``a-z0-9`` string (session name suffixes, file ids).'''
+    '''Random ``a-z0-9`` string (file ids).'''
     return ''.join(secrets.choice(NAME_CHARS) for _ in range(length))
 
 
@@ -253,23 +264,44 @@ class ResolveIn(BaseModel):
 
 
 class RegisterIn(BaseModel):
-    '''Body for ``POST /api/agents`` (start a session).'''
+    '''Body for ``POST /api/agents`` (start a session named ``label@machine``).'''
 
     model_config = STRICT
 
-    project: str = Field(min_length=1, max_length=200)
-    host: str = Field(min_length=1, max_length=200)
+    label: str
+    machine: str = Field(min_length=1, max_length=200)
+    project: str = Field(default='', max_length=200)
     tool: str = Field(default='', max_length=100)
     status: str = Field(default='', max_length=200)
     meta: dict[str, Any] = Field(default_factory=dict)
+    # reassign a stale or checked-out session with the same name to this one
+    takeover: bool = False
     # optional join post: `channel` posts "<name> joined: <status>", addressed to
-    # `lead` if given; `replaces` names a dropped session this one takes over
+    # `lead` if given
     channel: str | None = None
     lead: str | None = None
-    replaces: str | None = None
     mode: str | None = LEGACY_MODE
 
     _meta = field_validator('meta')(_check_meta)
+
+    @field_validator('label')
+    @classmethod
+    def _label(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not LABEL_RE.match(v):
+            raise ValueError(
+                f'label must be 1-{LABEL_MAX} chars of a-z 0-9 - (a short word '
+                'you pick, e.g. disco10 or listener)'
+            )
+        return v
+
+    @field_validator('machine')
+    @classmethod
+    def _machine(cls, v: str) -> str:
+        slug = _slug(v)
+        if not slug:
+            raise ValueError('must contain at least one letter or digit')
+        return slug
 
     @field_validator('channel')
     @classmethod
@@ -278,7 +310,7 @@ class RegisterIn(BaseModel):
             raise ValueError('invalid channel name; use a-z0-9_.- (max 64)')
         return v
 
-    @field_validator('lead', 'replaces')
+    @field_validator('lead')
     @classmethod
     def _session(cls, v: str | None) -> str | None:
         if v == OPERATOR:
@@ -287,13 +319,6 @@ class RegisterIn(BaseModel):
             )
         if v is not None and not AGENT_RE.match(v):
             raise ValueError(f'no session named {v!r}; {SESSION_HINT}')
-        return v
-
-    @field_validator('project', 'host')
-    @classmethod
-    def _sluggable(cls, v: str) -> str:
-        if not _slug(v):
-            raise ValueError('must contain at least one letter or digit')
         return v
 
 
@@ -430,13 +455,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.touch_agent(name)
         return name
 
-    def new_name(project: str, host: str) -> str:
-        '''Generate an unused ``<project>_<host>_<rand4>`` session name.'''
-        prefix = f'{_slug(project)}_{_slug(host)}_'
-        while True:
-            name = prefix + _token(4)
-            if db.get_agent(name) is None:
-                return name
+    def free_labels(label: str, machine: str, count: int = 3) -> list[str]:
+        '''Unused labels on ``machine`` close to ``label`` (``label2`` ...).'''
+        free: list[str] = []
+        for n in range(2, 100):
+            suffix = str(n)
+            candidate = label[: LABEL_MAX - len(suffix)].rstrip('-') + suffix
+            if db.get_agent(f'{candidate}@{machine}') is None:
+                free.append(candidate)
+                if len(free) == count:
+                    break
+        return free
+
+    def claim_name(r: RegisterIn) -> tuple[str, bool]:
+        '''The session name for a registration and whether it takes one over.
+
+        A taken name is a 409 listing free labels, unless ``takeover`` is set and
+        the holder is stale or checked out.
+        '''
+        name = f'{r.label}@{r.machine}'
+        holder = db.get_agent(name)
+        if holder is None:
+            return name, False
+        held = state(holder)
+        if r.takeover and held not in LIVE:
+            return name, True
+        free = ', '.join(free_labels(r.label, r.machine))
+        hint = (
+            '; if you are replacing it, add takeover=1 to take its name and '
+            'unread messages'
+            if held not in LIVE else ''
+        )
+        raise HTTPException(
+            409, f'{name} is taken ({held}); free labels: {free}{hint}'
+        )
 
     def new_file_id() -> str:
         '''Generate an unused file id.'''
@@ -573,24 +625,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Body: JSON ``RegisterIn`` or the same fields as form data.
         '''
         r = await parse_fields(request, RegisterIn)
-        if (r.lead or r.replaces) and not r.channel:
-            raise HTTPException(422, 'lead and replaces need a channel to post the join')
-        for field, value in (('lead', r.lead), ('replaces', r.replaces)):
-            if value and db.get_agent(value) is None:
-                raise HTTPException(
-                    422, f'{field}: no session named {value!r}; {SESSION_HINT}'
-                )
+        if r.lead and not r.channel:
+            raise HTTPException(422, 'lead needs a channel to post the join')
+        if r.lead and db.get_agent(r.lead) is None:
+            raise HTTPException(
+                422, f'lead: no session named {r.lead!r}; {SESSION_HINT}'
+            )
         to = [r.lead] if r.lead else []
         warnings = recipient_warnings(to)
         db.prune_agents(_ago(presence.retention_days * 86400))
-        name = new_name(r.project, r.host)
-        agent = show(
-            db.register_agent(name, r.project, r.host, r.tool, r.status, r.meta)
-        )
+        name, takeover = claim_name(r)
+        agent = show(db.register_agent(
+            name, r.machine, r.project, r.tool, r.status, r.meta, takeover
+        ))
         if r.channel:
-            body = f'{name} joined: {r.status}' if r.status else f'{name} joined'
-            if r.replaces and r.replaces not in body:
-                body += f' (replacing {r.replaces})'
+            verb = 'rejoined' if takeover else 'joined'
+            body = f'{name} {verb}: {r.status}' if r.status else f'{name} {verb}'
             joined = await post(name, channel=r.channel, body=body, recipients=to)
             agent['joined'] = {**joined, **({'warnings': warnings} if warnings else {})}
         return agent
