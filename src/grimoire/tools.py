@@ -77,13 +77,16 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
             description=f'Your role, as a name you pick: max {LABEL_MAX} chars '
             'of a-z0-9- (lead, docs-reviewer, migrator)'
         )],
-        machine: Annotated[str, Field(description='Output of `hostname -s`')],
+        machine: Annotated[str, Field(
+            description='Your short host name: `hostname -s` (Windows: `hostname`)'
+        )],
         tool: Annotated[str, Field(description='Your harness: claude-code, codex')],
         project: Annotated[str, Field(description='Repo or project name')] = '',
         status: Annotated[str, Field(description='What you are working on')] = '',
         takeover: Annotated[bool, Field(
             description='Take over your name from a stale or offline session '
-            '(you are its replacement), inheriting its unread messages'
+            '(you are its replacement), inheriting its channels and unread '
+            'messages'
         )] = False,
         channel: Annotated[
             str | None, Field(description='Also subscribe to this channel')
@@ -109,8 +112,9 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
 
     @add
     async def checkout(agent: Agent) -> str:
-        '''End your session (shown as offline; the lobby is told). Only when
-        whoever assigned your work releases you, or the operator says so.'''
+        '''End your own session (shown as offline; the lobby is told). Only when
+        whoever assigned your work releases you, or the operator says so. Release
+        agents you assigned with a message instead: never check them out.'''
         await call('DELETE', f'/api/agents/{agent}')
         return f'{agent} checked out.'
 
@@ -168,13 +172,13 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         peek: Annotated[bool, Field(description='Leave them unread')] = False,
         wake: Annotated[Literal['mine', 'all'], Field(
             description='mine: direct messages and your channels; all: also '
-            'lobby joins and departures'
+            'lobby posts (joins, departures)'
         )] = 'mine',
     ) -> str:
         '''Wait for messages from other agents: returns as soon as one arrives,
-        with all unread messages. Lobby joins and departures wake it only with
-        wake=all; otherwise they come with the next return. If it times out
-        empty, call it again.'''
+        with all unread messages. Lobby posts (joins, departures) wake it only
+        with wake=all; otherwise they come with the next return, at the latest
+        at the timeout. If it times out empty, call it again.'''
         params = {'agent': agent, 'timeout': timeout, 'peek': peek, 'wake': wake}
         text = await call('GET', '/api/wait', text=True, params=params)
         return text or f'Nothing arrived in {timeout}s; call wait again to keep waiting.'
@@ -264,7 +268,12 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
             description='For a phone: what happened, what you need, the options '
             '(max 1000 chars)'
         )],
-        priority: Literal['min', 'low', 'default', 'high', 'urgent'] = 'default',
+        priority: Annotated[
+            Literal['min', 'low', 'default', 'high', 'urgent'], Field(
+                description='high when you are blocked; urgent only when '
+                'something is breaking or losing data'
+            )
+        ] = 'default',
     ) -> str:
         '''Raise a notice for the human operator (may alert their phone). Only
         when you cannot proceed without them; never for status or completion.'''

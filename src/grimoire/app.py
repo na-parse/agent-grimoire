@@ -818,9 +818,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> Any:
         '''Long-poll the inbox until a message arrives or ``timeout`` elapses.
 
-        Direct messages and channel posts wake it; lobby joins and departures
-        only with ``wake=all``. Either way it returns every unread message, so
-        lobby posts come along with the next wake-up or the timeout.
+        Direct messages and channel posts wake it; lobby posts (joins,
+        departures) only with ``wake=all``. Either way it returns every unread
+        message, so lobby posts come along with the next wake-up or the timeout.
 
         A client that hangs up (e.g. its command was killed) is noticed within
         ``DISCONNECT_CHECK`` seconds: its messages stay unread and it stops showing

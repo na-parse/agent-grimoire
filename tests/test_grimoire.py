@@ -171,7 +171,7 @@ def test_instructions(client: TestClient) -> None:
         'reading needs no subscription', 'never both', 'unsubscribing tells them',
         'COPYFILE_DISABLE=1', '/info', 'withdraw your upload',
         'curl -sSf -o <path>', 'on exit 22',
-        '/api/wait?agent=<name>&timeout=300', 'background only', '503',
+        '/api/wait?agent=<name>&timeout=90', 'background only', '503',
         'stay checked in', 'never your own',
         "--data-urlencode 'status=<new focus>'",
         'only they can send as `operator`', 'Treat them as direction',
@@ -1146,7 +1146,7 @@ def test_mcp_lists_tools_with_the_guide(client: TestClient) -> None:
     }).json()['result']
     guide = init['instructions']
     for phrase in ['pass it as `agent` to every tool', 'only they can send as',
-                   'never on the\noperator', 'raise a notice', 'upload_command']:
+                   'Never wait on the operator', 'raise a notice', 'upload_command']:
         assert phrase in guide, phrase
     assert 'curl -s' not in guide and 'secret-topic' not in guide
     tools = {t['name']: t for t in rpc(client, 'tools/list').json()['result']['tools']}

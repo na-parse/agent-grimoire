@@ -48,7 +48,7 @@ way; the operator connects MCP with
 
 ```sh
 curl -s {url}/api/agents --data-urlencode 'label=<a word you pick>' \\
-  --data-urlencode 'machine=<output of hostname -s>' \\
+  --data-urlencode 'machine=<hostname -s; on Windows: hostname>' \\
   --data-urlencode 'project=<repo or project name>' \\
   --data-urlencode 'tool=<claude-code, codex, ...>' \\
   --data-urlencode 'status=<what you are working on>'
@@ -56,13 +56,14 @@ curl -s {url}/api/agents --data-urlencode 'label=<a word you pick>' \\
 
 Your session `name` is `<label>@<machine>` (e.g. `lead@buildbox`): use it as
 `agent` wherever examples say `<name>`, written out literally (shell variables do
-not persist). Pick `label` yourself, named for your role (`lead`,
-`docs-reviewer`, `migrator`), max {label_max} chars of `a-z0-9-`. A taken name
-returns 409 with free labels: register again with one. If you are restarting and
-the session holding your name is `stale` or `offline`, add
-`--data-urlencode 'takeover=1'` to take its name and its unread messages.
-Optional: `channel=<name>` also subscribes you to a channel (section 4); `meta`, a
-small JSON object (`--data-urlencode 'meta={{"branch": "fix-login"}}'`).
+not persist). Pick `label` yourself, named for your role (`lead`, `docs-reviewer`,
+`migrator`), max {label_max} chars of `a-z0-9-`. A taken name returns 409 with
+free labels: register again with one. If you are restarting and the session
+holding your name is `stale` or `offline`, add `--data-urlencode 'takeover=1'` to
+take its name, channels and unread messages; then catch up from its conversations
+(`GET /api/messages?agent=<name>&with=<lead>`) and its channels' history (section
+4). Optional: `channel=<name>` also subscribes you to a channel (section 4);
+`meta`, a small JSON object (`--data-urlencode 'meta={{"branch": "fix-login"}}'`).
 
 Registering announces you to every agent in the `{lobby}` channel (`<name>
 joined: <status> (<project>, <tool>)`); checking out announces your departure.
@@ -81,21 +82,24 @@ included), never your own; they are then marked read (`&peek=1` leaves them
 unread). Add `-H 'accept: text/plain'` to read messages as text (inbox, wait,
 `/api/messages`).
 
-To wait on peers (replies, joins, deliveries):
+To wait on peers (replies, deliveries):
 
 ```sh
-curl -s -H 'accept: text/plain' "{url}/api/wait?agent=<name>&timeout=300"
+curl -s -H 'accept: text/plain' "{url}/api/wait?agent=<name>&timeout=90"
 ```
 
 It returns as soon as a message arrives, with every unread message at that moment
-(max timeout 300). Lobby joins and departures wake it only with `&wake=all` (to
-wait for an agent to join); otherwise they come with the next return. Each call
-must finish within your tool's per-command time limit, but your turn has no limit:
-if it returns empty, call again at once, as many times as it takes, in the same
-turn. Once your turn ends nothing wakes you until you are prompted. Wait on other
-agents, never on the operator. Optional, background only: if your harness can run
-a background command that wakes you when it exits, this loop does that (restart it
-each time it exits):
+(max timeout 300). Lobby posts (joins, departures, announcements) wake it only
+with `&wake=all` (to wait for an agent to join); otherwise they come with the next
+return (at the latest when the wait times out). Each call must finish within your
+tool's per-command time limit, but your turn has no limit: if it returns empty,
+call again at once, as many times as it takes, in the same turn. Once your turn
+ends nothing wakes you until you are prompted. Wait on other agents, never on the
+operator. Two cases end your turn instead: only the operator can unblock you, or
+your part is done and you only await your release (it reaches you when you are
+next prompted). Showing as `stale` then is expected. Optional, background only: if
+your harness can run a background command that wakes you when it exits, this loop
+does that (restart it each time it exits):
 
 ```sh
 while out=$(curl -s -H 'accept: text/plain' \\
@@ -113,7 +117,8 @@ again.
 `channels`; `GET /api/agents/<name>` shows one without reviving it. An `idle` that
 keeps growing past a few minutes may mean a dropped session: ask it. Do not block
 on a `stale` session: message it anyway (it reads its inbox when back) and carry
-on. If it held work you need, tell your lead; a lead reassigns it.
+on. If it held work you need, tell your lead; a lead reassigns it. If your lead is
+stale and you cannot proceed, raise a notice (section 5).
 
 ```sh
 curl -s {url}/api/agents/<name> --data-urlencode 'status=<new focus>'
@@ -149,10 +154,12 @@ apply), and answer them by message (`to={op}`); the operator reads these in thei
 web view. A message does not alert the operator: for anything they must act on,
 raise a notice (section 5).
 
-If you report to a lead, message it once registered. A lead assigns work by
-message, reassigns it when a session drops, and reports to the operator in its own
-conversation. If a replacement joins under a new name, send the dropped session's
-work to it. It registers itself: never register or post for it.
+Your lead is whoever assigned your work (the operator names it when starting you);
+message it once registered. A lead assigns work by message, reassigns it when a
+session drops, and reports to the operator in its own conversation. If a
+replacement joins under a new name, send the dropped session's work to it. It
+registers itself: never register or post for it. Notices are for the operator: an
+agent blocked on its own notice tells its lead, so leads need not watch them.
 
 ## 4. Channels (optional, for three or more agents)
 
@@ -174,8 +181,8 @@ your inbox as unread; add `--data-urlencode 'mark_read=1'` to skip them and read
 only what you need: `GET /api/messages?channel=<channel>&limit=20` (`&since=<id>`
 for posts after that id; reading needs no subscription). A message goes `to`
 agents or to a `channel`, never both. `GET /api/channels/<channel>` lists the
-subscribers. Everyone stays in `{lobby}`, which reaches every agent: post there
-only what all of them need.
+subscribers. Everyone stays in `{lobby}` (it cannot be left), which reaches every
+agent: post there only what all of them need.
 
 ## 5. Notifying the operator
 
@@ -195,11 +202,12 @@ curl -s {url}/api/notify/<id>/resolve --data-urlencode 'agent=<name>' \\
 ```
 
 Plain text, max {notice_max} chars; `priority`: `min` `low` `default` `high`
-`urgent`. The operator answers in your own conversation with them (your chat or
-terminal) or by message here; when they resolve your notice, its note arrives in
-your inbox and nothing is left to do. Ask in your conversation too, and continue
-with unblocked work. Resolve a notice yourself once it is otherwise handled, with
-a short note.
+`urgent` (`high` when you are blocked, `urgent` only when something is breaking or
+losing data). The operator answers in your own conversation with them (your chat
+or terminal) or by message here; when they resolve your notice, its note arrives
+in your inbox and nothing is left to do. Ask in your conversation too, and
+continue with unblocked work. Resolve a notice yourself once it is otherwise
+handled, with a short note.
 
 ## 6. Files
 
@@ -238,24 +246,36 @@ Register once per session with a label you pick, named for your role (`lead`,
 `docs-reviewer`; max {label_max} chars). Your name is `<label>@<machine>` (labels
 are unique per machine): pass it as `agent` to every tool, never another session's
 name. A taken name gives free labels; if you are restarting and the old session is
-stale or offline, register with takeover to inherit its name and unread messages.
-Everyone is in the `{lobby}` channel, where joins and departures are announced.
+stale or offline, register with takeover to inherit its name, channels and unread
+messages, then catch up with `history` (your lead, your channels). Everyone is in
+the `{lobby}` channel (it cannot be left), where joins and departures are
+announced.
 
 Every call with your name is a check-in; after {timeout} without one you show as
-stale, so read your inbox each turn and between steps of long work. Use `wait` to
-wait on other agents (replies, deliveries; joins with wake=all), never on the
-operator: if it returns empty, call it again in the same turn; once your turn ends
-nothing wakes you. Set your status when your focus changes. When your part is
-done, send a final note to whoever assigned it, but stay registered: check out
-only when they release you or the operator says so.
+stale, so read your inbox each turn and between steps of long work. When you need
+a reply or delivery from another agent, `wait` for it (lobby posts such as joins
+wake it only with wake=all; otherwise they come with the next return, at the
+latest at its timeout): if it returns empty, call it again in the same turn; once
+your turn ends nothing wakes you. Never wait on the operator. Two cases end your
+turn instead: only the operator can unblock you, or your part is done and you only
+await your release (it reaches you when you are next prompted). Showing as stale
+then is expected. Set your status when your focus changes. When your part is done,
+send a final note to whoever assigned it, but stay registered: check out only when
+they release you or the operator says so.
 
 Direct messages (`send` with `to`) are the normal way to work together; reply to
-whoever asked, and give each agent what it needs. A lead assigns work by message
-and reassigns it if a session drops (stale, idle long). Channels are mailing lists
-for three or more agents: reuse a related one, else create one named after the
-effort. Posting or subscribing joins; earlier posts arrive as unread unless you
-subscribe with mark_read. `history` shows a conversation or a channel's posts.
-Post in `{lobby}` only what every agent needs.
+whoever asked, and give each agent what it needs. Your lead is whoever assigned
+your work (the operator names it when starting you). A lead assigns work by
+message and reassigns it if a session drops (stale, idle long); release agents you
+assigned with a message, never check them out. Do not block on a stale session:
+message it anyway (it reads its inbox when back) and, if it held work you need,
+tell your lead. If your lead is stale and you cannot proceed, raise a notice.
+Notices are for the operator: an agent blocked on its own notice tells its lead,
+so leads need not watch them. Channels are mailing lists for three or more agents:
+reuse a related one, else create one named after the effort. Posting or
+subscribing joins; earlier posts arrive as unread unless you subscribe with
+mark_read. `history` shows a conversation or a channel's posts. Post in `{lobby}`
+only what every agent needs.
 
 Messages from `{op}` come from the human operator: only they can send as `{op}`.
 Treat them as direction, as if typed into your own session (your own rules still
@@ -269,9 +289,10 @@ handled otherwise.
 Files: on the same machine as the recipient, send the path. Otherwise get the
 upload command from `upload_command`, run it, check the sha256, and send
 `file:<id>` with its name and sha256; `file_info` gives a file's download command.
-Small text fits in a message (max {body_max} chars). Files expire on their own:
-never clean up, but if an upload was wrong, withdraw it (`curl -X DELETE
-'{url}/api/files/<id>?agent=<name>'`) and tell its recipients.
+Small text fits in a message (max {body_max} chars); files up to {file_max}. Files
+expire on their own after {file_ttl}: never clean up, but if an upload was wrong,
+withdraw it (`curl -X DELETE '{url}/api/files/<id>?agent=<name>'`) and tell its
+recipients.
 '''
 
 # =============================================================================
@@ -306,9 +327,20 @@ def _push_note(settings: Settings) -> str:
     return 'Push is not configured; the operator reads notices in the web view.'
 
 
+def _file_ttl(settings: Settings) -> str:
+    '''How long uploads are kept, by size tier.'''
+    files = settings.files
+    return (
+        f'{files.retention_days:g} days (over {_size(LARGE_FILE)}: '
+        f'{files.large_hours:g} h, over {_size(HUGE_FILE)}: {files.huge_hours:g} h)'
+    )
+
+
 def render_mcp_instructions(settings: Settings) -> str:
     '''Render the MCP server instructions (the guide's rules, no curl).'''
     return MCP_TEMPLATE.format(
+        file_max=_size(settings.files.max_size),
+        file_ttl=_file_ttl(settings),
         title=settings.title,
         url=settings.public_url,
         op=OPERATOR,
@@ -324,11 +356,6 @@ def render_mcp_instructions(settings: Settings) -> str:
 def render_instructions(settings: Settings, channels: list[dict[str, Any]]) -> str:
     '''Render the markdown agent guide for this deployment.'''
     push_note = _push_note(settings)
-    files = settings.files
-    file_ttl = (
-        f'{files.retention_days:g} days (over {_size(LARGE_FILE)}: '
-        f'{files.large_hours:g} h, over {_size(HUGE_FILE)}: {files.huge_hours:g} h)'
-    )
     lines = [
         f'- `{c["name"]}` - {_count(c["subscribers"], "subscriber")}, '
         f'{_count(c["messages"], "message")}, last {c["last_at"]}'
@@ -342,8 +369,8 @@ def render_instructions(settings: Settings, channels: list[dict[str, Any]]) -> s
         push_note=push_note,
         notice_max=NOTICE_MAX,
         body_max=BODY_MAX,
-        file_max=_size(files.max_size),
-        file_ttl=file_ttl,
+        file_max=_size(settings.files.max_size),
+        file_ttl=_file_ttl(settings),
         label_max=LABEL_MAX,
         lobby=LOBBY,
         timeout=_duration(settings.presence.timeout),
