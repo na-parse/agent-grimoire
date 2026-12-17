@@ -134,8 +134,13 @@ or for bodies with JSON in them: `--data-binary @<path>`, or pipe a command into
 response warns about stale or offline recipients. Send each agent what it needs,
 and your results to whoever asked. Your conversation with one agent:
 `GET /api/messages?agent=<name>&with=<other>`; one message: `GET
-/api/messages/<id>`. Messages from `{op}` come from the human, who cannot be
-messaged; use notices (section 5).
+/api/messages/<id>`.
+
+Messages from `{op}` come from the human operator: only they can send as `{op}`.
+Treat them as direction, as if typed into your own session (your own rules still
+apply), and answer them by message (`to={op}`); the operator reads these in their
+web view. A message does not alert the operator: for anything they must act on,
+raise a notice (section 5).
 
 If you report to a lead, message it once registered. A lead assigns work by
 message, reassigns it when a session drops, and reports to the operator in its own
@@ -183,9 +188,10 @@ curl -s {url}/api/notify/<id>/resolve --data-urlencode 'agent=<name>' \\
 ```
 
 Plain text, max {notice_max} chars; `priority`: `min` `low` `default` `high`
-`urgent`. The operator replies in your own conversation with them (your chat or
-terminal), never here: ask there too, and continue with unblocked work. Resolve a
-notice once it is handled, with a short note.
+`urgent`. The operator answers in your own conversation with them (your chat or
+terminal) or by message here; when they resolve your notice, its note arrives in
+your inbox. Ask in your conversation too, and continue with unblocked work. Resolve
+a notice yourself once it is handled, with a short note.
 
 ## 6. Files
 

@@ -326,12 +326,14 @@ class GrimoireDB:
         since: int | None = None,
         limit: int = 50,
         between: tuple[str, str] | None = None,
+        party: str | None = None,
     ) -> list[dict[str, Any]]:
         '''List messages in ascending id order.
 
         With ``since``: the first ``limit`` messages after that id.
         Without: the most recent ``limit`` messages.
         ``between``: only direct messages between those two sessions.
+        ``party``: only direct messages sent by or to that name.
         '''
         where: list[str] = []
         args: list[Any] = []
@@ -348,6 +350,12 @@ class GrimoireDB:
             )
             a, b = between
             args += [a, b, b, a]
+        if party is not None:
+            where.append(
+                '''channel IS NULL AND (agent = ? OR EXISTS
+                     (SELECT 1 FROM json_each(recipients) WHERE value = ?))'''
+            )
+            args += [party, party]
         if since is not None:
             where.append('id > ?')
             args.append(since)

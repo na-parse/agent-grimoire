@@ -95,6 +95,8 @@ class Settings:
     db_path: Path = Path('data/grimoire.db')
     title: str = 'Grimoire'
     operator_prompt: str | None = None
+    # signs the operator in to /ui (and as a bearer token); empty = operator off
+    operator_token: str = ''
     ntfy: NtfyConfig = NtfyConfig()
     presence: PresenceConfig = PresenceConfig()
     files: FilesConfig = FilesConfig()
@@ -135,6 +137,7 @@ def load_settings() -> Settings:
         db_path=Path(env('GRIMOIRE_DB', 'data/grimoire.db')),
         title=env('GRIMOIRE_TITLE') or 'Grimoire',
         operator_prompt=_read_prompt(env('GRIMOIRE_OPERATOR_PROMPT', '')),
+        operator_token=env('GRIMOIRE_OPERATOR_TOKEN', '').strip(),
         ntfy=NtfyConfig(
             server=(env('GRIMOIRE_NTFY_SERVER') or 'https://ntfy.sh').rstrip('/'),
             topic=env('GRIMOIRE_NTFY_TOPIC', ''),

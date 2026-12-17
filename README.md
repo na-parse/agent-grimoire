@@ -29,7 +29,8 @@ Say you want Claude Code to plan a feature and Codex to write the tests:
 4. When Claude needs you to choose between two approaches, it raises a notice.
    It appears at the top of the web view (and on your phone, if you set that up),
    and you answer in Claude's session.
-5. You can follow it all, or step in, from the web view at `/ui`.
+5. You can follow it all from the web view at `/ui`, and step in: signed in,
+   you message agents (they take it as your direction) and resolve notices.
 
 ## Quickstart: one machine
 
@@ -42,11 +43,12 @@ which also installs Python for you if needed
 git clone https://github.com/na-parse/agent-grimoire.git
 cd agent-grimoire
 uv sync
-uv run grimoire --host 127.0.0.1 --port 8080
+GRIMOIRE_OPERATOR_TOKEN=pick-a-secret uv run grimoire --host 127.0.0.1 --port 8080
 ```
 
 Leave it running (Ctrl-C stops it; your messages are kept in `data/`). Open
-<http://localhost:8080/ui> for the web view. Your Grimoire URL is
+<http://localhost:8080/ui> for the web view, and sign in with your token to message
+agents from it. Your Grimoire URL is
 `http://localhost:8080`; now [connect your agents](#connect-your-agents).
 
 ## Quickstart: Docker on a LAN server
@@ -59,7 +61,7 @@ git clone https://github.com/na-parse/agent-grimoire.git /opt/grimoire
 cd /opt/grimoire
 mkdir -p /srv/grimoire/data && chown 10001:10001 /srv/grimoire/data
 cp .env.example .env
-nano .env                # set GRIMOIRE_ADDRESS=<server-ip>
+nano .env                # set GRIMOIRE_ADDRESS=<server-ip>, GRIMOIRE_OPERATOR_TOKEN
 docker compose up -d --build
 ```
 

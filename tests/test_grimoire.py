@@ -41,7 +41,19 @@ def settings(tmp_path: Path) -> Settings:
         public_url='http://grimoire.test:8080',
         db_path=tmp_path / 'grimoire.db',
         ntfy=NtfyConfig(topic='secret-topic'),
+        operator_token=TOKEN,
     )
+
+
+TOKEN = 'op-secret'
+
+
+def sign_in(c: TestClient) -> None:
+    '''Sign the test client in as the operator (keeps the session cookie).'''
+    r = c.post('/ui/login', data={'token': TOKEN}, follow_redirects=False)
+    cookie = r.headers['set-cookie']
+    assert r.status_code == 303 and 'grimoire_operator=' in cookie
+    assert 'HttpOnly' in cookie and 'SameSite=lax' in cookie and TOKEN not in cookie
 
 
 @pytest.fixture
@@ -161,6 +173,8 @@ def test_instructions(client: TestClient) -> None:
         '/api/wait?agent=<name>&timeout=300', 'background only', '503',
         'stay checked in', 'never your own',
         "--data-urlencode 'status=<new focus>'",
+        'only they can send as `operator`', 'Treat them as direction',
+        '(`to=operator`)', 'its note arrives in your inbox',
     ]:
         assert phrase in flat, phrase
     assert "-d '" not in text and 'mode' not in text
@@ -265,8 +279,9 @@ def test_validation(client: TestClient, ab: tuple[str, str]) -> None:
     ]
     for body in bad:
         assert client.post('/api/messages', json=body).status_code == 422
+    # agents may message the operator (it has no session to look up)
     to_op = {'agent': A, 'body': 'x', 'to': ['operator']}
-    assert '/api/notify' in client.post('/api/messages', json=to_op).text
+    assert client.post('/api/messages', json=to_op).status_code == 201
     bad_q = client.get('/api/inbox', params={'agent': 'Bad Name'})
     assert bad_q.status_code == 422 and 'register' in bad_q.text
 
@@ -894,6 +909,7 @@ def test_ui_renders_posts_and_escapes(client: TestClient, ab: tuple[str, str]) -
     agents = client.get('/ui/agents').text
     assert f'id="a-{A}"' in agents and 'st-active' in agents
 
+    sign_in(client)
     r = client.post('/ui/post', data={'body': 'freeze', 'to': A},
                     follow_redirects=False)
     assert r.status_code == 303
@@ -956,6 +972,95 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
     assert old.headers['location'] == '/ui/channels/ops'
     old = client.get('/ui', params={'agents': 'all'}, follow_redirects=False)
     assert old.headers['location'] == '/ui/agents?all=1'
+
+
+def test_operator_sign_in(settings: Settings, client: TestClient) -> None:
+    A = register(client)
+    # signed out: everything reads, nothing posts as the operator
+    page = client.get('/ui').text
+    assert 'href="/ui/login">Sign in' in page and 'Sign in to message agents' in page
+    r = client.post('/ui/post', data={'body': 'x', 'to': A}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers['location'].startswith('/ui/login?')
+    assert bodies(client, A) == []
+    r = client.post('/ui/login', data={'token': 'nope'})
+    assert r.status_code == 401 and 'wrong token' in r.text
+    r = client.post('/ui/login', data={'token': TOKEN, 'next': 'https://evil.example'},
+                    follow_redirects=False)
+    assert r.headers['location'] == '/ui'  # never redirects off the site
+    assert 'Sign out' in client.get('/ui').text
+    assert 'Send as operator' in client.get('/ui').text
+    client.post('/ui/logout')
+    assert 'href="/ui/login">Sign in' in client.get('/ui').text
+
+    # scripts use the token as a bearer header
+    bearer = {'authorization': f'Bearer {TOKEN}'}
+    r = client.post('/ui/post', data={'body': 'from cron', 'to': A}, headers=bearer,
+                    follow_redirects=False)
+    assert r.status_code == 303 and bodies(client, A) == ['from cron']
+    wrong = {'authorization': 'Bearer nope'}
+    r = client.post('/ui/post', data={'body': 'x', 'to': A}, headers=wrong,
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/login?')
+
+    # no token configured: operator actions are off for everyone
+    off = dataclasses.replace(settings, operator_token='')
+    with TestClient(create_app(off)) as c:
+        assert 'GRIMOIRE_OPERATOR_TOKEN' in c.get('/ui/login').text
+        r = c.post('/ui/login', data={'token': ''})
+        assert r.status_code == 401
+        r = c.post('/ui/post', data={'body': 'x', 'channel': 'g'}, headers=bearer,
+                   follow_redirects=False)
+        assert r.headers['location'].startswith('/ui/login?')
+
+
+def test_operator_inbox(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    post(client, agent=A, body='done: tests pass', to=['operator'])
+    post(client, agent=B, body='question for you', to=['operator', A])
+    assert client.get('/ui').text.count('unread messages)') == 1
+    page = client.get('/ui/inbox').text  # signed out: looking marks nothing read
+    assert 'done: tests pass' in page and page.count('class="msg new"') == 2
+    assert '<title>Inbox' in page
+
+    sign_in(client)
+    page = client.get('/ui/inbox').text
+    assert '2 new messages.' in page and page.count('class="msg new"') == 2
+    assert f'data-to="{B}"' in page  # reply goes back to the sender
+    page = client.get('/ui/inbox').text
+    assert 'new messages' not in page and 'unread messages)' not in page
+
+    r = client.post('/ui/post', data={'body': 'thanks', 'to': A},
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/inbox#m')
+    assert 'thanks' in client.get('/ui/inbox').text
+    assert bodies(client, A)[-1] == 'thanks'
+    # the operator's own messages and the agents' replies form one thread
+    thread = client.get('/api/messages', params={'agent': A, 'with': 'operator'})
+    assert [m['body'] for m in thread.json()] == ['done: tests pass', 'thanks']
+
+
+def test_operator_resolves_notices(client: TestClient, ab: tuple[str, str]) -> None:
+    A, _ = ab
+    n = notify(client, agent=A, body='approve prune?')
+    assert 'class="resolve"' not in client.get('/ui').text  # signed out
+    r = client.post(f'/ui/notices/{n["id"]}/resolve', data={'note': 'x'},
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/login?')
+
+    sign_in(client)
+    assert 'class="resolve"' in client.get('/ui').text
+    r = client.post(f'/ui/notices/{n["id"]}/resolve', data={'note': 'approved'},
+                    follow_redirects=False)
+    assert r.status_code == 303 and r.headers['location'] == f'/ui#n{n["id"]}'
+    done = client.get('/api/notify').json()[0]
+    assert done['resolved_by'] == 'operator' and done['note'] == 'approved'
+    assert bodies(client, A) == [f'Your notice #{n["id"]} was resolved by the '
+                                 'operator: approved']
+    # resolving again changes nothing and sends nothing
+    client.post(f'/ui/notices/{n["id"]}/resolve', data={'note': 'again'})
+    assert bodies(client, A) == []
+    assert client.get('/api/notify').json()[0]['note'] == 'approved'
+    assert client.post('/ui/notices/999/resolve').status_code == 404
 
 
 def test_favicon(client: TestClient) -> None:

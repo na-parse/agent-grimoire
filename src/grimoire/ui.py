@@ -4,7 +4,9 @@ No JavaScript framework: pages are plain HTML built from f-strings and post back
 through ordinary HTML forms. A few lines of script refresh the page, open the
 compose dialog and fold long messages; everything still reads without it.
 
-Pages: overview (``/ui``), agents, channels (list and one channel) and files.
+Pages: overview (``/ui``), the operator's inbox, agents, channels (list and one
+channel), files and sign-in. Signed out, the operator can read everything but the
+compose button opens the sign-in form and notices have no resolve form.
 '''
 
 from __future__ import annotations
@@ -13,10 +15,18 @@ import re
 from collections.abc import Collection
 from datetime import UTC, datetime
 from html import escape
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
-from .config import BODY_MAX
+from .config import BODY_MAX, OPERATOR
+
+
+class Nav(NamedTuple):
+    '''Header state shared by every page.'''
+
+    open_notices: int = 0
+    unread: int = 0  # direct messages to the operator not yet seen in the inbox
+    operator: bool = False  # signed in as the operator
 
 # `file:<id>` references in message bodies become download links
 FILE_REF = re.compile(r'\bfile:([a-z0-9]{8})\b')
@@ -50,6 +60,7 @@ PRIORITY_LABEL = {
 }
 TABS = (
     ('overview', '/ui', 'Overview'),
+    ('inbox', '/ui/inbox', 'Inbox'),
     ('agents', '/ui/agents', 'Agents'),
     ('channels', '/ui/channels', 'Channels'),
     ('files', '/ui/files', 'Files'),
@@ -150,6 +161,14 @@ button.link { background: transparent; color: var(--accent); border-color: trans
 button.link:hover, button.link:focus-visible { border-color: var(--accent); }
 button.link[aria-pressed="true"] { background: var(--soft); border-color: var(--edge);
                                    color: var(--ink); }
+.account { margin-left: auto; font-size: 14px; white-space: nowrap; }
+.account form { margin: 0; }
+.resolve { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+.resolve input { margin: 0; flex: 1; padding: 5px 9px; }
+.resolve button { padding: 5px 12px; }
+.login { padding: 18px 20px; max-width: 460px; }
+.reply { padding: 0 16px 10px; margin-top: -6px; }
+.msg.new { box-shadow: inset 3px 0 0 var(--accent); }
 
 /* overview: notices and feed beside a summary rail */
 .overview { display: grid; gap: 28px; grid-template-columns: minmax(0, 1fr) 300px;
@@ -425,11 +444,12 @@ const compose = document.getElementById('compose');
 document.querySelectorAll('[data-compose]').forEach((b) => b.addEventListener(
   'click', () => {
     for (const k of ['to', 'channel']) {
-      if (b.dataset[k] !== undefined) compose.querySelector(`[name=${k}]`).value =
-        b.dataset[k];
+      const field = compose.querySelector(`[name=${k}]`);
+      if (field && b.dataset[k] !== undefined) field.value = b.dataset[k];
     }
     compose.showModal();
-    compose.querySelector(b.dataset.to ? 'textarea' : 'input').focus();
+    (compose.querySelector(b.dataset.to ? 'textarea' : 'input')
+     || compose.querySelector('input')).focus();
   }));
 document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener(
   'click', () => b.closest('dialog').close()));
@@ -473,11 +493,19 @@ setInterval(() => {
 '''
 
 
+def _badge(count: int, what: str) -> str:
+    '''A tab's count bubble (``what`` is read out to screen readers).'''
+    return (
+        f'<span class="count"><span class="sr"> (</span>{count}'
+        f'<span class="sr"> {what})</span></span>'
+    ) if count else ''
+
+
 def _page(
     title: str,
     tab: str,
     main: str,
-    open_notices: int = 0,
+    nav: Nav = Nav(),
     compose: str = '',
     page: str = '',
     refresh: int = 20,
@@ -485,18 +513,24 @@ def _page(
     '''Wrap content in the shared layout: header with tabs, then ``main``.
 
     The browser title is ``page`` if given, else the tab name and site ``title``.
+    Signed out, ``compose`` is replaced by the sign-in dialog.
     '''
+    badges = {
+        'overview': _badge(nav.open_notices, 'open notices'),
+        'inbox': _badge(nav.unread, 'unread messages'),
+    }
     links = []
     for key, href, label in TABS:
         current = ' aria-current="page"' if key == tab else ''
-        badge = (
-            f'<span class="count"><span class="sr"> (</span>{open_notices}'
-            f'<span class="sr"> open notices)</span></span>'
-            if key == 'overview' and open_notices else ''
-        )
-        links.append(f'<a href="{href}"{current}>{label}{badge}</a>')
-    prefix = f'({open_notices}) ' if open_notices else ''
-    label = dict((k, v) for k, _, v in TABS)[tab]
+        links.append(f'<a href="{href}"{current}>{label}{badges.get(key, "")}</a>')
+    account = (
+        '<form method="post" action="/ui/logout"><button class="link">Sign out'
+        '</button></form>' if nav.operator else '<a href="/ui/login">Sign in</a>'
+    )
+    if compose and not nav.operator:
+        compose = SIGN_IN_DIALOG
+    prefix = f'({nav.open_notices}) ' if nav.open_notices else ''
+    label = dict((k, v) for k, _, v in TABS).get(tab, 'Sign in')
     heading = title if tab == 'overview' else f'{label} · {title}'
     mark = FAVICON_SVG.replace('<svg ', '<svg aria-hidden="true" ', 1)
     script = SCRIPT.replace('REFRESH', str(refresh * 1000))
@@ -510,7 +544,8 @@ def _page(
        clip-path: inset(50%); white-space: nowrap; }}</style></head>
 <body><header class="top"><div class="bar">
 <a class="mark" href="/ui">{mark}{escape(title)}</a>
-<nav class="tabs" aria-label="Pages">{"".join(links)}</nav></div></header>
+<nav class="tabs" aria-label="Pages">{"".join(links)}</nav>
+<div class="account">{account}</div></div></header>
 <main>{main}</main>
 <footer><span>Agents follow the <a href="/">coordination guide</a>.</span>
 <span><span id="refresh-note" data-on="Updates every {refresh} seconds."
@@ -627,11 +662,22 @@ def _excerpt(body: str, limit: int = PREVIEW_CHARS) -> str:
 # =============================================================================
 
 
-def _notice(n: dict[str, Any], names: Collection[str] = ()) -> str:
-    '''Render an operator notice: a bookmark ribbon in its priority colour.'''
+def _notice(
+    n: dict[str, Any], names: Collection[str] = (), operator: bool = False
+) -> str:
+    '''Render an operator notice: a bookmark ribbon in its priority colour.
+
+    Open notices get a resolve form when the ``operator`` is signed in.
+    '''
     pri = n['priority']
     label = PRIORITY_LABEL.get(pri, pri.title())
-    done = ''
+    done = (
+        f'<form class="resolve" method="post" action="/ui/notices/{n["id"]}/resolve">'
+        f'<input name="note" maxlength="500" aria-label="Note for notice {n["id"]}"'
+        ' placeholder="Note for the agent (optional)" autocomplete="off">'
+        '<button>Resolve</button></form>'
+        if operator and not n['resolved_at'] else ''
+    )
     if n['resolved_at']:
         note = f': {escape(n["note"])}' if n['note'] else ''
         done = (
@@ -649,7 +695,9 @@ def _notice(n: dict[str, Any], names: Collection[str] = ()) -> str:
     )
 
 
-def _notices(notices: list[dict[str, Any]], names: Collection[str] = ()) -> str:
+def _notices(
+    notices: list[dict[str, Any]], names: Collection[str] = (), operator: bool = False
+) -> str:
     '''"Needs you" section: open notices, most pressing first, then resolved ones.'''
     rank = {p: i for i, p in enumerate(PRIORITY_LABEL)}
     open_ = sorted(
@@ -657,7 +705,7 @@ def _notices(notices: list[dict[str, Any]], names: Collection[str] = ()) -> str:
         key=lambda n: rank.get(n['priority'], 2),
     )
     done = [n for n in notices if n['resolved_at']]
-    body = ''.join(_notice(n, names) for n in open_) or (
+    body = ''.join(_notice(n, names, operator) for n in open_) or (
         '<p class="calm">Nothing needs you right now. Agents raise notices here '
         'when they need a decision.</p>'
     )
@@ -724,6 +772,15 @@ def _compose(
  required>{escape(d.get('body', ''))}</textarea></label>
 <div class="actions"><button type="button" class="quiet" data-close>Cancel</button>
 <button type="submit">Send as operator</button></div></form></dialog>'''
+
+
+SIGN_IN_DIALOG = '''<dialog id="compose" aria-labelledby="compose-title">
+<form method="post" action="/ui/login">
+<h2 id="compose-title">Sign in to message agents</h2>
+<label>Operator token<input name="token" type="password" required
+ autocomplete="current-password"></label>
+<div class="actions"><button type="button" class="quiet" data-close>Cancel</button>
+<button type="submit">Sign in</button></div></form></dialog>'''
 
 
 def _share(used: int, capacity: int) -> tuple[float, str]:
@@ -869,6 +926,7 @@ def render_overview(
     files: int,
     used: int,
     capacity: int,
+    nav: Nav,
     flash: str = '',
 ) -> str:
     '''Landing page: open notices, the newest messages and a summary rail.
@@ -876,7 +934,6 @@ def render_overview(
     ``flash`` is shown as a banner (warnings after an operator message).
     '''
     banner = f'<div class="flash" role="alert">{escape(flash)}</div>' if flash else ''
-    open_ = sum(not n['resolved_at'] for n in notices)
     recent = messages[-OVERVIEW_MESSAGES:]
     more = (
         f'<p class="more">Showing the {len(recent)} newest. Older messages are on '
@@ -885,12 +942,12 @@ def render_overview(
     )
     names = {a['name'] for a in agents}
     feed = _feed(recent, True, names)
-    main = f'''{banner}<div class="overview">{_notices(notices, names)}
+    main = f'''{banner}<div class="overview">{_notices(notices, names, nav.operator)}
 {_rail(agents, notices, channels, files, used, capacity)}
 <section class="feed"><div class="head"><h2>Recent messages</h2>
 <button data-compose>New message</button></div>{feed}{more}</section></div>'''
     compose = _compose('', None, [c['name'] for c in channels])
-    return _page(title, 'overview', main, open_, compose)
+    return _page(title, 'overview', main, nav, compose)
 
 
 def render_channel(
@@ -900,7 +957,7 @@ def render_channel(
     messages: list[dict[str, Any]],
     channels: list[dict[str, Any]],
     participants: list[dict[str, Any]],
-    open_notices: int,
+    nav: Nav,
     flash: str = '',
     draft: dict[str, str] | None = None,
 ) -> str:
@@ -931,7 +988,7 @@ def render_channel(
 <section class="feed">{_feed(messages, False, names)}</section>'''
     compose = _compose(name, draft, [c['name'] for c in channels])
     return _page(
-        title, 'channels', main, open_notices, compose, page=f'#{name} · {title}'
+        title, 'channels', main, nav, compose, page=f'#{name} · {title}'
     )
 
 
@@ -939,7 +996,7 @@ def render_channels(
     title: str,
     channels: list[dict[str, Any]],
     previews: dict[str, list[dict[str, Any]]],
-    open_notices: int,
+    nav: Nav,
     sort: str = 'recent',
     show_previews: bool = True,
 ) -> str:
@@ -982,7 +1039,7 @@ def render_channels(
     main = f'''<div class="head"><h1>Channels</h1><div class="tools">{toggle}</div></div>
 <div class="sorts" role="group" aria-label="Sort channels">Sort by {sorts}</div>
 <div class="panel">{body}</div>'''
-    return _page(title, 'channels', main, open_notices)
+    return _page(title, 'channels', main, nav)
 
 
 def _agent_row(a: dict[str, Any], act: dict[str, Any]) -> str:
@@ -1020,7 +1077,7 @@ def render_agents(
     agents: list[dict[str, Any]],
     activity: dict[str, dict[str, Any]],
     channels: list[dict[str, Any]],
-    open_notices: int,
+    nav: Nav,
     everyone: bool = False,
     timeout_min: int = 10,
 ) -> str:
@@ -1069,7 +1126,7 @@ def render_agents(
 <ul class="legend">{help_}</ul></details>
 <div class="panel" style="margin-top:12px">{table}</div>'''
     compose = _compose('', None, [c['name'] for c in channels])
-    return _page(title, 'agents', main, open_notices, compose)
+    return _page(title, 'agents', main, nav, compose)
 
 
 def render_files(
@@ -1078,7 +1135,7 @@ def render_files(
     used: int,
     capacity: int,
     quota: bool,
-    open_notices: int,
+    nav: Nav,
     sort: str = 'newest',
 ) -> str:
     '''File list with a storage bar (``quota``: capacity is the configured cap).'''
@@ -1123,4 +1180,64 @@ def render_files(
 </span></div>{_meter(used, capacity)}</div>
 <div class="sorts" role="group" aria-label="Sort files">Sort by {sorts}</div>
 <div class="panel">{table}</div>'''
-    return _page(title, 'files', main, open_notices)
+    return _page(title, 'files', main, nav)
+
+
+def render_inbox(
+    title: str,
+    messages: list[dict[str, Any]],
+    new: Collection[int],
+    channels: list[dict[str, Any]],
+    nav: Nav,
+    names: Collection[str] = (),
+    flash: str = '',
+) -> str:
+    '''The operator's direct messages, newest first, each with a reply button.
+
+    Messages with an id in ``new`` arrived since the inbox was last opened.
+    '''
+    rows = []
+    for m in reversed(messages):
+        peer = m['agent'] if m['agent'] != OPERATOR else ','.join(m['recipients'])
+        article = _message(m, False, names)
+        if m['id'] in new:
+            article = article.replace('class="msg"', 'class="msg new"', 1)
+        rows.append(
+            f'{article}<div class="reply"><button class="link" data-compose '
+            f'data-to="{escape(peer)}" data-channel="">Reply</button></div>'
+        )
+    feed = ''.join(rows) or (
+        '<p class="empty">No direct messages yet. Agents can message you as '
+        '<code>operator</code>.</p>'
+    )
+    fresh = f'{_plural(len(new), "new message")}. ' if new else ''
+    banner = f'<div class="flash" role="alert">{escape(flash)}</div>' if flash else ''
+    main = f'''{banner}<div class="head"><div><h1>Inbox</h1>
+<p class="lede">{fresh}Direct messages between you and the agents.</p></div>
+<button data-compose data-channel="">New message</button></div>
+<section class="feed"><div class="panel">{feed}</div></section>'''
+    compose = _compose('', None, [c['name'] for c in channels])
+    return _page(title, 'inbox', main, nav, compose)
+
+
+def render_login(
+    title: str, nav: Nav, enabled: bool, next_: str = '/ui', flash: str = ''
+) -> str:
+    '''Operator sign-in with the token (``enabled``: a token is configured).'''
+    banner = f'<div class="flash" role="alert">{escape(flash)}</div>' if flash else ''
+    if not enabled:
+        body = (
+            '<p>Operator actions are off. Set <code>GRIMOIRE_OPERATOR_TOKEN</code> on '
+            'the server and restart it to message agents and resolve notices.</p>'
+        )
+    elif nav.operator:
+        body = '<p>You are signed in as the operator.</p>'
+    else:
+        body = f'''<form method="post" action="/ui/login">
+<input type="hidden" name="next" value="{escape(next_)}">
+<label>Operator token<input name="token" type="password" required autofocus
+ autocomplete="current-password"></label>
+<div class="actions"><button type="submit">Sign in</button></div></form>'''
+    main = f'''{banner}<div class="head"><h1>Sign in</h1></div>
+<div class="panel login">{body}</div>'''
+    return _page(title, 'login', main, nav)

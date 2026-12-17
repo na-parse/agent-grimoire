@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -52,10 +54,13 @@ from .instructions import NOTICE_MAX, render_instructions
 from .ntfy import NtfyNotifier
 from .ui import (
     FAVICON_SVG,
+    Nav,
     render_agents,
     render_channel,
     render_channels,
     render_files,
+    render_inbox,
+    render_login,
     render_overview,
 )
 
@@ -79,6 +84,10 @@ FILES_GC_INTERVAL = 600.0
 FILE_ID_LEN = 8
 # Largest message/notice request body read (bytes); covers BODY_MAX in any encoding
 REQUEST_MAX = 64 * 1024
+# Operator sign-in: a browser cookie derived from the token, kept this long
+SESSION_COOKIE = 'grimoire_operator'
+SESSION_DAYS = 30
+SIGN_IN_FIRST = 'sign in as the operator first'
 
 
 def _slug(text: str) -> str:
@@ -251,11 +260,7 @@ class PostIn(BaseModel):
     @field_validator('to')
     @classmethod
     def _to(cls, v: list[str]) -> list[str]:
-        if OPERATOR in v:
-            raise ValueError(
-                f'{OPERATOR} (the human) cannot be addressed; use POST /api/notify'
-            )
-        bad = [n for n in v if not AGENT_RE.match(n)]
+        bad = [n for n in v if n != OPERATOR and not AGENT_RE.match(n)]
         if bad:
             raise ValueError(f'invalid recipient names: {bad}')
         return v
@@ -476,6 +481,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Presence Helpers
     # -------------------------------------------------------------------------
 
+    def session_key() -> str:
+        '''Cookie value for a signed-in operator (changes with the token).'''
+        key = settings.operator_token.encode()
+        return hmac.new(key, b'grimoire operator session', hashlib.sha256).hexdigest()
+
+    def is_operator(request: Request) -> bool:
+        '''True if the request comes from the operator.
+
+        The one place operator identity is decided: the token as a bearer header
+        (scripts), or the session cookie set by signing in (browser). With no
+        token configured nobody is the operator, so operator actions are off.
+        '''
+        token = settings.operator_token
+        if not token:
+            return False
+        auth = request.headers.get('authorization', '')
+        if auth.lower().startswith('bearer '):
+            return hmac.compare_digest(auth[7:].strip().encode(), token.encode())
+        cookie = request.cookies.get(SESSION_COOKIE, '')
+        return hmac.compare_digest(cookie.encode(), session_key().encode())
+
+    def sign_in_first(back: str = '/ui') -> Response:
+        '''Send a signed-out browser to the sign-in page, then back.'''
+        query = f'next={quote(back)}&flash={quote(SIGN_IN_FIRST)}'
+        return RedirectResponse(f'/ui/login?{query}', status_code=303)
+
     def require_agent(name: str) -> str:
         '''Validate a registered session name and record presence (any call).'''
         if not AGENT_RE.match(name):
@@ -559,7 +590,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def recipient_warnings(to: list[str]) -> list[str]:
         '''Reject unknown recipients; warn about ones that are not live.'''
-        found = {n: db.get_agent(n) for n in to}
+        found = {n: db.get_agent(n) for n in to if n != OPERATOR}
         unknown = [n for n, a in found.items() if a is None]
         if unknown:
             raise HTTPException(422, f'unknown recipients: {unknown}')
@@ -956,13 +987,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         '''Open notice count, shown on every operator page.'''
         return len(db.list_notices(open_only=True, limit=100))
 
+    def nav(request: Request) -> Nav:
+        '''Header state: open notices, unread operator messages, signed in.'''
+        unread = len(db.inbox(OPERATOR, peek=True, limit=500))
+        return Nav(open_notices(), unread, is_operator(request))
+
     def storage() -> tuple[int, int]:
         '''Bytes Grimoire holds and the most it may hold (quota, else disk).'''
         used = db.files_usage()
         return used, limits.max_total or used + store.free()
 
     def channel_page(
-        channel: str, flash: str = '', draft: dict[str, str] | None = None
+        request: Request,
+        channel: str,
+        flash: str = '',
+        draft: dict[str, str] | None = None,
     ) -> str:
         '''Render one channel (``draft`` refills the compose form after an error).'''
         channels = db.list_channels()
@@ -977,7 +1016,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 known.get(n, {'name': n, 'state': 'offline'})
                 for n in db.subscribers(channel)
             ],
-            open_notices(),
+            nav(request),
             flash=flash,
             draft=draft,
         )
@@ -993,7 +1032,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get('/ui', response_class=HTMLResponse, include_in_schema=False)
     async def ui_index(
-        channel: str | None = None, agents: str = '', flash: str = ''
+        request: Request, channel: str | None = None, agents: str = '', flash: str = ''
     ) -> Response:
         # pre-tab links (?channel=, ?agents=all) moved to their own pages
         if channel:
@@ -1011,29 +1050,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             len(db.list_files(limit=500)),
             used,
             capacity,
+            nav(request),
             flash,
         ))
 
+    @app.get('/ui/inbox', response_class=HTMLResponse, include_in_schema=False)
+    async def ui_inbox(request: Request, flash: str = '') -> str:
+        # only the signed-in operator marks messages read by looking
+        new = [m['id'] for m in db.inbox(OPERATOR, peek=not is_operator(request))]
+        return render_inbox(
+            settings.title,
+            db.list_messages(limit=100, party=OPERATOR),
+            set(new),
+            db.list_channels(),
+            nav(request),
+            {a['name'] for a in agents_view(everyone=True)},
+            flash=flash,
+        )
+
     @app.get('/ui/agents', response_class=HTMLResponse, include_in_schema=False)
-    async def ui_agents(all: int = 0) -> str:
+    async def ui_agents(request: Request, all: int = 0) -> str:
         shown = agents_view(bool(all))
         return render_agents(
             settings.title,
             shown if all else shown[:UI_AGENTS],
             db.agent_activity(),
             db.list_channels(),
-            open_notices(),
+            nav(request),
             everyone=bool(all),
             timeout_min=int(presence.timeout // 60),
         )
 
     @app.get('/ui/channels', response_class=HTMLResponse, include_in_schema=False)
-    async def ui_channels(sort: str = 'recent', previews: int = 1) -> str:
+    async def ui_channels(
+        request: Request, sort: str = 'recent', previews: int = 1
+    ) -> str:
         return render_channels(
             settings.title,
             db.list_channels(),
             db.channel_previews() if previews else {},
-            open_notices(),
+            nav(request),
             sort=sort,
             show_previews=bool(previews),
         )
@@ -1041,11 +1097,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get(
         '/ui/channels/{channel}', response_class=HTMLResponse, include_in_schema=False
     )
-    async def ui_channel(channel: str, flash: str = '') -> str:
-        return channel_page(channel, flash)
+    async def ui_channel(request: Request, channel: str, flash: str = '') -> str:
+        return channel_page(request, channel, flash)
 
     @app.get('/ui/files', response_class=HTMLResponse, include_in_schema=False)
-    async def ui_files(sort: str = 'newest') -> str:
+    async def ui_files(request: Request, sort: str = 'newest') -> str:
         used, capacity = storage()
         return render_files(
             settings.title,
@@ -1053,17 +1109,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             used,
             capacity,
             bool(limits.max_total),
-            open_notices(),
+            nav(request),
             sort=sort,
         )
 
+    # -------------------------------------------------------------------------
+    # Operator Sign-in & Actions
+    # -------------------------------------------------------------------------
+
+    async def form_fields(request: Request) -> dict[str, str]:
+        '''A urlencoded form as a dict of trimmed values.'''
+        raw = parse_qs((await request.body()).decode())
+        return {k: v[0].strip() for k, v in raw.items()}
+
+    @app.get('/ui/login', response_class=HTMLResponse, include_in_schema=False)
+    async def ui_login(request: Request, next: str = '/ui', flash: str = '') -> str:
+        return render_login(
+            settings.title, nav(request), bool(settings.operator_token), next, flash
+        )
+
+    @app.post('/ui/login', include_in_schema=False)
+    async def ui_login_post(request: Request) -> Response:
+        form = await form_fields(request)
+        back = form.get('next', '/ui')
+        back = back if back.startswith('/ui') else '/ui'  # never leave the site
+        token = settings.operator_token
+        if not token or not hmac.compare_digest(
+            form.get('token', '').encode(), token.encode()
+        ):
+            page = render_login(
+                settings.title, nav(request), bool(token), back, 'wrong token'
+            )
+            return HTMLResponse(page, status_code=401)
+        response = RedirectResponse(back, status_code=303)
+        # lax: links from elsewhere (an ntfy alert) arrive signed in, while forms
+        # posted from other sites never carry the cookie
+        response.set_cookie(
+            SESSION_COOKIE, session_key(), max_age=int(SESSION_DAYS * 86400),
+            httponly=True, samesite='lax',
+        )
+        return response
+
+    @app.post('/ui/logout', include_in_schema=False)
+    async def ui_logout() -> Response:
+        response = RedirectResponse('/ui', status_code=303)
+        response.delete_cookie(SESSION_COOKIE)
+        return response
+
+    @app.post('/ui/notices/{notice_id}/resolve', include_in_schema=False)
+    async def ui_resolve(notice_id: int, request: Request) -> Response:
+        '''Resolve a notice as the operator; the agent that raised it gets the note.'''
+        if not is_operator(request):
+            return sign_in_first(f'/ui#n{notice_id}')
+        note = (await form_fields(request)).get('note', '')[:500]
+        before = db.get_notice(notice_id)
+        if before is None:
+            raise HTTPException(404, f'notice {notice_id} not found')
+        db.resolve_notice(notice_id, OPERATOR, note)
+        if not before['resolved_at'] and db.get_agent(before['agent']):
+            text = f'Your notice #{notice_id} was resolved by the operator'
+            await post(
+                OPERATOR, f'{text}: {note}' if note else f'{text}.',
+                recipients=[before['agent']],
+            )
+        return RedirectResponse(f'/ui#n{notice_id}', status_code=303)
+
     @app.post('/ui/post', include_in_schema=False)
     async def ui_post(request: Request) -> Response:
-        raw = parse_qs((await request.body()).decode())
-        form = {k: v[0].strip() for k, v in raw.items()}
+        if not is_operator(request):
+            return sign_in_first()
+        form = await form_fields(request)
         body = form.get('body', '')
         channel = form.get('channel', '')
-        to = [n.strip() for n in form.get('to', '').split(',') if n.strip()]
+        to = [n for n in _names(form.get('to', '')) if n != OPERATOR]
         # recipients make it a direct message, else it goes to the channel's list
         try:
             if not body or not (to or CHANNEL_RE.match(channel)):
@@ -1076,11 +1194,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException as exc:
             # re-render with the error and the operator's draft instead of raw JSON
             shown = channel if CHANNEL_RE.match(channel) else LOBBY
-            page = channel_page(shown, flash=str(exc.detail), draft=form)
+            page = channel_page(request, shown, flash=str(exc.detail), draft=form)
             return HTMLResponse(page, status_code=422)
         if to:
             msg = await post(OPERATOR, body, recipients=to)
-            where = '/ui'
+            where = '/ui/inbox'
         else:
             msg = await post(OPERATOR, body, channel=channel)
             where = f'/ui/channels/{quote(channel)}'
