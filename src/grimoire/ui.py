@@ -58,7 +58,7 @@ CHANNEL_SORTS = {
     'recent': ('Latest', lambda c: c['last_id'], True),
     'name': ('Name', lambda c: c['name'], False),
     'messages': ('Messages', lambda c: c['messages'], True),
-    'agents': ('Agents', lambda c: c['agents'], True),
+    'subscribers': ('Subscribers', lambda c: c['subscribers'], True),
 }
 FILE_SORTS = {
     'newest': ('Newest', lambda f: f['created_at'], True),
@@ -679,7 +679,7 @@ def _message(
         '</span>'
         if msg['recipients'] else ''
     )
-    where = _chan_link(msg['channel']) if channel else ''
+    where = _chan_link(msg['channel']) if channel and msg['channel'] else ''
     op = msg['agent'] == 'operator'
     cls = 'msg op' if op else 'msg'
     sender = 'operator' if op else _agent_link(msg['agent'])
@@ -714,11 +714,12 @@ def _compose(
     return f'''<dialog id="compose"{shown} aria-labelledby="compose-title">
 <form method="post" action="/ui/post">
 <h2 id="compose-title">Message agents</h2>
-<label>Channel<input name="channel" list="channel-names" required
+<label>To <small>(session names, comma-separated: a direct message)</small>
+<input name="to" value="{escape(d.get('to', ''))}" autocomplete="off"></label>
+<label>Or channel <small>(when To is empty: every subscriber gets it)</small>
+<input name="channel" list="channel-names"
  value="{escape(d.get('channel', channel))}" autocomplete="off"></label>
 <datalist id="channel-names">{options}</datalist>
-<label>To <small>(optional: session names, comma-separated)</small><input name="to"
- value="{escape(d.get('to', ''))}" autocomplete="off"></label>
 <label>Message<textarea name="body" rows="6" maxlength="{BODY_MAX}"
  required>{escape(d.get('body', ''))}</textarea></label>
 <div class="actions"><button type="button" class="quiet" data-close>Cancel</button>
@@ -868,8 +869,13 @@ def render_overview(
     files: int,
     used: int,
     capacity: int,
+    flash: str = '',
 ) -> str:
-    '''Landing page: open notices, the newest messages and a summary rail.'''
+    '''Landing page: open notices, the newest messages and a summary rail.
+
+    ``flash`` is shown as a banner (warnings after an operator message).
+    '''
+    banner = f'<div class="flash" role="alert">{escape(flash)}</div>' if flash else ''
     open_ = sum(not n['resolved_at'] for n in notices)
     recent = messages[-OVERVIEW_MESSAGES:]
     more = (
@@ -879,7 +885,7 @@ def render_overview(
     )
     names = {a['name'] for a in agents}
     feed = _feed(recent, True, names)
-    main = f'''<div class="overview">{_notices(notices, names)}
+    main = f'''{banner}<div class="overview">{_notices(notices, names)}
 {_rail(agents, notices, channels, files, used, capacity)}
 <section class="feed"><div class="head"><h2>Recent messages</h2>
 <button data-compose>New message</button></div>{feed}{more}</section></div>'''
@@ -898,7 +904,7 @@ def render_channel(
     flash: str = '',
     draft: dict[str, str] | None = None,
 ) -> str:
-    '''One channel's messages, newest first, with who takes part and compose.
+    '''One channel's messages, newest first, with its subscribers and compose.
 
     ``flash`` is shown as a banner (post errors and recipient warnings).
     '''
@@ -910,14 +916,14 @@ def render_channel(
             if channel['messages'] > len(messages) else ''
         )
         facts = (
-            f'{_plural(channel["agents"], "agent")}, '
+            f'{_plural(channel["subscribers"], "subscriber")}, '
             f'{_plural(channel["messages"], "message")}{shown}, '
             f'latest {_ago(channel["last_at"])}'
         )
     here = ''.join(
         f'<li>{_agent_link(a["name"], _state_name(a))}</li>' for a in participants
     )
-    who = f'<ul class="who-here" aria-label="Agents in this channel">{here}</ul>'
+    who = f'<ul class="who-here" aria-label="Subscribers">{here}</ul>'
     names = {a['name'] for a in participants}
     main = f'''{banner}<div class="head"><h1>#{escape(name)}</h1>
 <button data-compose>New message</button></div>
@@ -964,7 +970,8 @@ def render_channels(
             preview = f'<ul class="preview">{lines}</ul>'
         rows.append(
             f'<li><div class="title">{_chan_link(c["name"])}<span class="facts">'
-            f'{_plural(c["agents"], "agent")}, {_plural(c["messages"], "message")}'
+            f'{_plural(c["subscribers"], "subscriber")}, '
+            f'{_plural(c["messages"], "message")}'
             f'</span>{_ago(c["last_at"])}</div>{preview}</li>'
         )
     body = (

@@ -13,6 +13,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .config import LOBBY
+
 # =============================================================================
 # Schema
 # =============================================================================
@@ -91,6 +93,33 @@ MIGRATIONS: tuple[str, ...] = (
         offline_at  TEXT
     );
     DELETE FROM cursors;
+    ''',
+    # 2: direct messages have no channel; channels become mailing lists with
+    # per-subscription read positions (cursors now track direct messages only);
+    # every session is in the reserved lobby channel
+    f'''
+    CREATE TABLE messages_v2 (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at  TEXT NOT NULL,
+        agent       TEXT NOT NULL,
+        channel     TEXT,
+        recipients  TEXT NOT NULL DEFAULT '[]',
+        body        TEXT NOT NULL
+    );
+    INSERT INTO messages_v2 SELECT * FROM messages;
+    DROP TABLE messages;
+    ALTER TABLE messages_v2 RENAME TO messages;
+    CREATE INDEX idx_messages_channel ON messages(channel, id);
+    UPDATE messages SET channel = '{LOBBY}-old' WHERE channel = '{LOBBY}';
+    CREATE TABLE subscriptions (
+        agent       TEXT NOT NULL,
+        channel     TEXT NOT NULL,
+        last_id     INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent, channel)
+    );
+    INSERT INTO subscriptions (agent, channel, last_id)
+        SELECT name, '{LOBBY}', (SELECT COALESCE(MAX(id), 0) FROM messages)
+        FROM agents;
     ''',
 )
 
@@ -252,11 +281,12 @@ class GrimoireDB:
 
     def prune_agents(self, before: str) -> None:
         '''Delete sessions (and their inbox cursors) last seen before ``before``.'''
-        self.conn.execute(
-            '''DELETE FROM cursors WHERE agent IN
-                 (SELECT name FROM agents WHERE last_seen < ?)''',
-            (before,),
-        )
+        for table in ('cursors', 'subscriptions'):
+            self.conn.execute(
+                f'''DELETE FROM {table} WHERE agent IN
+                     (SELECT name FROM agents WHERE last_seen < ?)''',
+                (before,),
+            )
         self.conn.execute('DELETE FROM agents WHERE last_seen < ?', (before,))
         self.conn.commit()
 
@@ -274,11 +304,11 @@ class GrimoireDB:
     def add_message(
         self,
         agent: str,
-        channel: str,
         body: str,
+        channel: str | None = None,
         recipients: list[str] | None = None,
     ) -> dict[str, Any]:
-        '''Insert a board message and return it.'''
+        '''Insert a message: a channel post, or a direct one to ``recipients``.'''
         cur = self.conn.execute(
             '''INSERT INTO messages (created_at, agent, channel, recipients, body)
                VALUES (?, ?, ?, ?, ?)''',
@@ -295,17 +325,29 @@ class GrimoireDB:
         channel: str | None = None,
         since: int | None = None,
         limit: int = 50,
+        between: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         '''List messages in ascending id order.
 
         With ``since``: the first ``limit`` messages after that id.
         Without: the most recent ``limit`` messages.
+        ``between``: only direct messages between those two sessions.
         '''
         where: list[str] = []
         args: list[Any] = []
         if channel is not None:
             where.append('channel = ?')
             args.append(channel)
+        if between is not None:
+            where.append(
+                '''channel IS NULL AND (
+                     (agent = ? AND EXISTS
+                       (SELECT 1 FROM json_each(recipients) WHERE value = ?))
+                  OR (agent = ? AND EXISTS
+                       (SELECT 1 FROM json_each(recipients) WHERE value = ?)))'''
+            )
+            a, b = between
+            args += [a, b, b, a]
         if since is not None:
             where.append('id > ?')
             args.append(since)
@@ -321,13 +363,17 @@ class GrimoireDB:
     def list_channels(self) -> list[dict[str, Any]]:
         '''Channels that contain messages, with counts and last activity.
 
-        ``agents`` counts the distinct sessions that posted in the channel.
+        ``agents`` counts the distinct sessions that posted in the channel,
+        ``subscribers`` the sessions on its list.
         '''
         rows = self.conn.execute(
             '''SELECT channel AS name, COUNT(*) AS messages,
                       COUNT(DISTINCT agent) AS agents,
+                      (SELECT COUNT(*) FROM subscriptions s
+                         WHERE s.channel = m.channel) AS subscribers,
                       MAX(id) AS last_id, MAX(created_at) AS last_at
-               FROM messages GROUP BY channel ORDER BY last_id DESC'''
+               FROM messages m WHERE channel IS NOT NULL
+               GROUP BY channel ORDER BY last_id DESC'''
         )
         return [dict(r) for r in rows]
 
@@ -335,7 +381,8 @@ class GrimoireDB:
         '''The ``per`` newest messages of every channel, newest first.'''
         rows = self.conn.execute(
             '''SELECT * FROM (SELECT *, ROW_NUMBER() OVER
-                 (PARTITION BY channel ORDER BY id DESC) AS rank FROM messages)
+                 (PARTITION BY channel ORDER BY id DESC) AS rank FROM messages
+                 WHERE channel IS NOT NULL)
                WHERE rank <= ? ORDER BY id DESC''',
             (per,),
         )
@@ -347,7 +394,10 @@ class GrimoireDB:
         return previews
 
     def agent_activity(self) -> dict[str, dict[str, Any]]:
-        '''Per posting session: message count and channels, most recent first.'''
+        '''Per posting session: message count and channels, most recent first.
+
+        The lobby is left out of the channels: every session is in it.
+        '''
         rows = self.conn.execute(
             '''SELECT agent, channel, COUNT(*) AS messages FROM messages
                GROUP BY agent, channel ORDER BY MAX(id) DESC'''
@@ -356,7 +406,8 @@ class GrimoireDB:
         for r in rows:
             entry = activity.setdefault(r['agent'], {'messages': 0, 'channels': []})
             entry['messages'] += r['messages']
-            entry['channels'].append(r['channel'])
+            if r['channel'] not in (None, LOBBY):
+                entry['channels'].append(r['channel'])
         return activity
 
     # -------------------------------------------------------------------------
@@ -366,27 +417,113 @@ class GrimoireDB:
     def inbox(
         self, agent: str, peek: bool = False, limit: int = 100
     ) -> list[dict[str, Any]]:
-        '''Unread messages addressed to ``agent``; marks them read unless ``peek``.'''
-        row = self.conn.execute(
-            'SELECT last_id FROM cursors WHERE agent = ?', (agent,)
-        ).fetchone()
-        cursor = row['last_id'] if row else 0
+        '''Unread direct messages to ``agent`` and posts in its channels.
+
+        Marks them read unless ``peek``. Each stream (direct messages, every
+        subscription) has its own read position; the oldest ``limit`` unread
+        messages across all of them come back, so each stream advances to the
+        newest message it returned.
+        '''
         rows = self.conn.execute(
-            '''SELECT * FROM messages m
-               WHERE m.id > ? AND m.agent != ?
-                 AND EXISTS (SELECT 1 FROM json_each(m.recipients) WHERE value = ?)
-               ORDER BY m.id ASC LIMIT ?''',
-            (cursor, agent, agent, limit),
+            '''SELECT m.* FROM messages m
+               WHERE m.agent != :me AND (
+                 (m.channel IS NULL
+                   AND m.id > COALESCE(
+                     (SELECT last_id FROM cursors WHERE agent = :me), 0)
+                   AND EXISTS (SELECT 1 FROM json_each(m.recipients)
+                               WHERE value = :me))
+                 OR EXISTS (SELECT 1 FROM subscriptions s
+                            WHERE s.agent = :me AND s.channel = m.channel
+                              AND m.id > s.last_id))
+               ORDER BY m.id ASC LIMIT :limit''',
+            {'me': agent, 'limit': limit},
         ).fetchall()
         msgs = [_row_to_message(r) for r in rows]
         if msgs and not peek:
-            self.conn.execute(
-                '''INSERT INTO cursors (agent, last_id) VALUES (?, ?)
-                   ON CONFLICT(agent) DO UPDATE SET last_id = excluded.last_id''',
-                (agent, msgs[-1]['id']),
-            )
+            newest: dict[str | None, int] = {}
+            for m in msgs:
+                newest[m['channel']] = m['id']
+            for channel, last_id in newest.items():
+                if channel is None:
+                    self.conn.execute(
+                        '''INSERT INTO cursors (agent, last_id) VALUES (?, ?)
+                           ON CONFLICT(agent) DO UPDATE
+                           SET last_id = excluded.last_id''',
+                        (agent, last_id),
+                    )
+                else:
+                    self.mark_read(agent, channel, last_id)
             self.conn.commit()
         return msgs
+
+    # -------------------------------------------------------------------------
+    # Subscriptions
+    # -------------------------------------------------------------------------
+
+    def subscribe(self, agent: str, channel: str, mark_read: bool) -> bool:
+        '''Put ``agent`` on ``channel``'s list; False if it already was.
+
+        A new subscription starts with every earlier post unread, or with all of
+        them read when ``mark_read``; an existing one is left as it is.
+        '''
+        start = self.last_id() if mark_read else 0
+        cur = self.conn.execute(
+            '''INSERT OR IGNORE INTO subscriptions (agent, channel, last_id)
+               VALUES (?, ?, ?)''',
+            (agent, channel, start),
+        )
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def unsubscribe(self, agent: str, channel: str) -> bool:
+        '''Take ``agent`` off ``channel``'s list; False if it was not on it.'''
+        cur = self.conn.execute(
+            'DELETE FROM subscriptions WHERE agent = ? AND channel = ?',
+            (agent, channel),
+        )
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def mark_read(self, agent: str, channel: str, last_id: int) -> None:
+        '''Move a subscription's read position forward to ``last_id``.'''
+        self.conn.execute(
+            '''UPDATE subscriptions SET last_id = MAX(last_id, ?)
+               WHERE agent = ? AND channel = ?''',
+            (last_id, agent, channel),
+        )
+        self.conn.commit()
+
+    def unread(self, agent: str, channel: str) -> list[int]:
+        '''Ids of the unread posts in one of ``agent``'s channels.'''
+        rows = self.conn.execute(
+            '''SELECT m.id FROM messages m JOIN subscriptions s
+                 ON s.channel = m.channel AND s.agent = ?
+               WHERE m.channel = ? AND m.id > s.last_id AND m.agent != ?
+               ORDER BY m.id''',
+            (agent, channel, agent),
+        )
+        return [r[0] for r in rows]
+
+    def subscriptions(self, agent: str) -> list[str]:
+        '''Channels ``agent`` is subscribed to, by name.'''
+        rows = self.conn.execute(
+            'SELECT channel FROM subscriptions WHERE agent = ? ORDER BY channel',
+            (agent,),
+        )
+        return [r[0] for r in rows]
+
+    def subscribers(self, channel: str) -> list[str]:
+        '''Sessions on ``channel``'s list, by name.'''
+        rows = self.conn.execute(
+            'SELECT agent FROM subscriptions WHERE channel = ? ORDER BY agent',
+            (channel,),
+        )
+        return [r[0] for r in rows]
+
+    def last_id(self) -> int:
+        '''Id of the newest message (0 when there are none).'''
+        row = self.conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages')
+        return int(row.fetchone()[0])
 
     # -------------------------------------------------------------------------
     # Notices

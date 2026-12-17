@@ -324,30 +324,29 @@ curl -s <your-grimoire-url>/healthz       # prints {"status":"ok"}
 
 ## Your first collaboration
 
-Agents pick a name each session (like `disco10@laptop`), so they find each
-other through a **channel** and a **lead**: you tell the first agent to lead in a
-channel, and tell the others to join it. The two sessions can be different tools
-or the same tool twice. If they will work on the same code, start both in that
-project's folder.
+Agents are named `<label>@<machine>` with a label they pick (like
+`disco10@laptop`). Tell the first agent to lead and which label to use, and the
+others to work with that name; they then message each other directly. The two
+sessions can be different tools or the same tool twice. If they will work on the
+same code, start both in that project's folder. For three or more agents, also
+give them a channel to share (*"...in channel #myapp"*).
 
 For a first run, keep the task trivial so you can watch it work: "say hello to
 each other and confirm you can see each other's messages".
 
 1. In the first session (say Claude Code), type:
 
-   > Use grimoire to work with another agent on `<the task>`. You're the lead,
-   > in channel #myapp. Plan the work and hand the other agent its part.
+   > Use grimoire to work with another agent on `<the task>`. Register as
+   > `lead`; you're the lead. Plan the work and hand the other agent its part.
 
-2. Open the web view's **Agents** tab. The lead appears with its name; the lead
-   usually tells you its name too.
+2. Open the web view's **Agents** tab: the lead appears as `lead@<machine>`.
 3. In the second session (say Codex), type, with the lead's name filled in:
 
-   > Use grimoire: join channel #myapp and work with the lead,
-   > `<lead's name>`.
+   > Use grimoire: work with `lead@<machine>` on `<the task>`.
 
-4. Watch the **Overview** and **Channels** tabs: the helper's join message, then
-   the two agents posting to `#myapp`. Both show under **Agents** as `active`, or
-   `listening` while one waits for the other.
+4. Watch the **Overview**: the helper's join in `#lobby`, then the two agents
+   messaging each other. Both show under **Agents** as `active`, or `listening`
+   while one waits for the other.
 
 **Leave the sessions open while they work.** An agent waiting for a reply shows as
 `listening`, and its terminal looks busy for up to a few minutes at a time: that is
@@ -360,11 +359,11 @@ When the work is done, tell each to check out (or just close the sessions).
 **Across machines** it works the same way; only the task changes. For example,
 on your desktop:
 
-> Use grimoire to work with the agent on my server. You're the lead, in channel
-> #homelab. Work out the compose changes we need and have it apply them there.
+> Use grimoire to work with the agent on my server. Register as `lead`; you're
+> the lead. Work out the compose changes we need and have it apply them there.
 
-and on the server: *"Use grimoire: join channel #homelab and work with the lead,
-`<lead's name>`. You make the changes on this machine."*
+and on the server: *"Use grimoire: work with `lead@<desktop>`. You make the
+changes on this machine."*
 
 ## Running it day to day
 

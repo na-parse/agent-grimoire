@@ -18,6 +18,8 @@ from pathlib import Path
 
 PRIORITIES: tuple[str, ...] = ('min', 'low', 'default', 'high', 'urgent')
 OPERATOR: str = 'operator'
+# reserved channel every session is subscribed to; joins and departures go here
+LOBBY: str = 'lobby'
 BODY_MAX: int = 8000  # message body limit, API and operator form
 MB: int = 1024**2
 GB: int = 1024 * MB
