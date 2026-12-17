@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import itertools
+import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,7 @@ from grimoire.config import (
     Settings,
     load_settings,
 )
+from grimoire.db import MIGRATIONS, SCHEMA, GrimoireDB
 from grimoire.instructions import DEFAULT_OPERATOR_PROMPT
 from grimoire.ntfy import NtfyNotifier
 
@@ -38,7 +42,19 @@ def settings(tmp_path: Path) -> Settings:
         public_url='http://grimoire.test:8080',
         db_path=tmp_path / 'grimoire.db',
         ntfy=NtfyConfig(topic='secret-topic'),
+        operator_token=TOKEN,
     )
+
+
+TOKEN = 'op-secret'
+
+
+def sign_in(c: TestClient) -> None:
+    '''Sign the test client in as the operator (keeps the session cookie).'''
+    r = c.post('/ui/login', data={'token': TOKEN}, follow_redirects=False)
+    cookie = r.headers['set-cookie']
+    assert r.status_code == 303 and 'grimoire_operator=' in cookie
+    assert 'HttpOnly' in cookie and 'SameSite=lax' in cookie and TOKEN not in cookie
 
 
 @pytest.fixture
@@ -56,12 +72,22 @@ def client(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 @pytest.fixture
 def ab(client: TestClient) -> tuple[str, str]:
-    '''Two registered sessions on different hosts.'''
-    return register(client), register(client, project='app', host='db01')
+    '''Two registered sessions on different machines, inboxes empty.'''
+    pair = register(client), register(client, project='app', machine='db01')
+    for name in pair:
+        client.get('/api/inbox', params={'agent': name})  # drop the lobby joins
+    return pair
+
+
+LABELS = itertools.count(1)
 
 
 def register(c: TestClient, **body: Any) -> str:
-    body = {'project': 'infra', 'host': 'buildbox', 'tool': 'claude-code', **body}
+    '''Register a session (a fresh label unless one is given); return its name.'''
+    body = {
+        'label': f'agent{next(LABELS)}', 'machine': 'buildbox', 'project': 'infra',
+        'tool': 'claude-code', **body,
+    }
     r = c.post('/api/agents', json=body)
     assert r.status_code == 201, r.text
     return r.json()['name']
@@ -133,16 +159,24 @@ def test_instructions(client: TestClient) -> None:
     assert DEFAULT_OPERATOR_PROMPT in text
     for phrase in [
         'not private', 'None yet', 'After 10 min without', '7 days silent',
-        'Use only your own name in calls', 'replace a dropped session',
+        'Use only your own name in calls', 'replacement joins under a new name',
         'never register or post for it', 'without reviving it',
         'call again at once', 'release you', 'never check them out',
-        'A lead leaves out `lead`', 'replaces=<its name>',
-        "read from the lead's first post", 'returns only posts after that id',
-        'not just because new posts exist', 'COPYFILE_DISABLE=1', '/info',
-        'withdraw your upload', 'curl -sSf -o <path>', 'on exit 22',
-        '/api/wait?agent=<name>&timeout=300', 'background only', '503',
-        'stay checked in', 'only messages with you in `to`',
-        "--data-urlencode 'status=<new focus>'", 'infra-scripts_buildbox_8i7z',
+        "'takeover=1'", 'free labels', 'lead@buildbox',
+        'announces you to every agent in the `lobby` channel',
+        'checking out announces your departure', 'message it once registered',
+        '/api/messages?agent=<name>&to=<a>,<b>', '&with=<other>',
+        '## 4. Channels (optional, for three or more agents)',
+        'a post reaches every subscriber', "'mark_read=1'",
+        'reading needs no subscription', 'never both', 'unsubscribing tells them',
+        'COPYFILE_DISABLE=1', '/info', 'withdraw your upload',
+        'curl -sSf -o <path>', 'on exit 22',
+        '/api/wait?agent=<name>&timeout=90', 'background only', '503',
+        'stay checked in', 'never your own',
+        "--data-urlencode 'status=<new focus>'",
+        'only they can send as `operator`', 'Treat them as direction',
+        'claude mcp add --transport http grimoire http://grimoire.test:8080/mcp',
+        '(`to=operator`)', 'its note arrives in your inbox',
     ]:
         assert phrase in flat, phrase
     assert "-d '" not in text and 'mode' not in text
@@ -152,7 +186,7 @@ def test_instructions(client: TestClient) -> None:
     assert client.get('/llms.txt').text == text
 
     post(client, agent=register(client), channel='db01-migration', body='x')
-    assert '`db01-migration` - 1 messages' in client.get('/').text
+    assert '`db01-migration` - 1 subscriber, 1 message' in client.get('/').text
 
 
 def test_custom_operator_prompt_and_no_push(tmp_path: Path) -> None:
@@ -169,6 +203,48 @@ def test_custom_operator_prompt_and_no_push(tmp_path: Path) -> None:
 # =============================================================================
 
 
+def test_migrations_upgrade_a_v0_database(tmp_path: Path) -> None:
+    path = tmp_path / 'old.db'
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    old.execute(
+        "INSERT INTO agents (name, project, host, first_seen, last_seen) "
+        "VALUES ('infra_box_ab12', 'infra', 'box', 't', 't')"
+    )
+    old.execute("INSERT INTO cursors VALUES ('infra_box_ab12', 3)")
+    old.execute(
+        "INSERT INTO messages (created_at, agent, channel, body) "
+        "VALUES ('t', 'infra_box_ab12', 'g', 'kept')"
+    )
+    old.execute(
+        "INSERT INTO messages (created_at, agent, channel, body) "
+        "VALUES ('t', 'infra_box_ab12', 'lobby', 'old lobby')"
+    )
+    old.commit()
+    old.close()
+
+    db = GrimoireDB(path)
+    version = db.conn.execute('PRAGMA user_version').fetchone()[0]
+    assert version == len(MIGRATIONS)
+    # old sessions are gone, their history stays
+    assert db.list_agents() == [] and db.list_messages()[0]['body'] == 'kept'
+    assert db.conn.execute('SELECT COUNT(*) FROM cursors').fetchone()[0] == 0
+    db.register_agent('a@box', 'box', '', '', '', {})
+    assert db.get_agent('a@box')['machine'] == 'box'
+    # an old channel named lobby moves aside; direct messages have no channel
+    assert [m['channel'] for m in db.list_messages()] == ['g', 'lobby-old']
+    dm = db.add_message('a@box', 'hi', recipients=['b@box'])
+    assert dm['channel'] is None and dm['id'] == 3
+    db.close()
+    GrimoireDB(path).close()  # already current: nothing to apply
+
+    newer = sqlite3.connect(path)
+    newer.execute(f'PRAGMA user_version = {len(MIGRATIONS) + 1}')
+    newer.close()
+    with pytest.raises(RuntimeError, match='newer than this Grimoire'):
+        GrimoireDB(path)
+
+
 def test_post_and_read(client: TestClient, ab: tuple[str, str]) -> None:
     A, B = ab
     m1 = post(client, agent=A, channel='general', body='hello')
@@ -181,12 +257,12 @@ def test_post_and_read(client: TestClient, ab: tuple[str, str]) -> None:
     assert client.get(f'/api/messages/{m1["id"]}').json()['body'] == 'hello'
     assert client.get('/api/messages/999').status_code == 404
     channels = client.get('/api/channels').json()
-    assert [c['name'] for c in channels] == ['other', 'general']
+    assert [c['name'] for c in channels] == ['other', 'general', 'lobby']
 
 
 def test_inbox_cursor_and_peek(client: TestClient, ab: tuple[str, str]) -> None:
     A, B = ab
-    post(client, agent=A, channel='general', body='for B', to=[B])
+    post(client, agent=A, body='for B', to=[B])
     assert len(client.get('/api/inbox', params={'agent': B, 'peek': 1}).json()) == 1
     assert len(client.get('/api/inbox', params={'agent': B}).json()) == 1
     assert client.get('/api/inbox', params={'agent': B}).json() == []
@@ -200,13 +276,14 @@ def test_validation(client: TestClient, ab: tuple[str, str]) -> None:
         {'agent': A, 'channel': 'Bad Channel', 'body': 'x'},
         {'agent': A, 'body': 'no channel'},
         {'agent': A, 'channel': 'general', 'body': ''},
-        {'agent': A, 'channel': 'general', 'body': 'x', 'to': ['Not A Name']},
-        {'agent': A, 'channel': 'general', 'body': 'x', 'to': ['nobody_here_0000']},
+        {'agent': A, 'body': 'x', 'to': ['Not A Name']},
+        {'agent': A, 'body': 'x', 'to': ['nobody@here']},
     ]
     for body in bad:
         assert client.post('/api/messages', json=body).status_code == 422
-    to_op = {'agent': A, 'channel': 'general', 'body': 'x', 'to': ['operator']}
-    assert '/api/notify' in client.post('/api/messages', json=to_op).text
+    # agents may message the operator (it has no session to look up)
+    to_op = {'agent': A, 'body': 'x', 'to': ['operator']}
+    assert client.post('/api/messages', json=to_op).status_code == 201
     bad_q = client.get('/api/inbox', params={'agent': 'Bad Name'})
     assert bad_q.status_code == 422 and 'register' in bad_q.text
 
@@ -214,8 +291,8 @@ def test_validation(client: TestClient, ab: tuple[str, str]) -> None:
 def test_plain_text_bodies(client: TestClient, ab: tuple[str, str]) -> None:
     A, B = ab
     text = 'Don\'t merge: "core.py" fails on $EMPTY\n```\n`x` \\n é\n```'
-    r = client.post('/api/messages', params={'agent': A, 'channel': 'general',
-                    'to': f' {B} ,'}, content=f'{text}\n'.encode())
+    r = client.post('/api/messages', params={'agent': A, 'to': f' {B} ,'},
+                    content=f'{text}\n'.encode())
     assert r.status_code == 201, r.text
     assert r.json()['body'] == text and r.json()['recipients'] == [B]
     assert client.get('/api/inbox', params={'agent': B}).json()[0]['body'] == text
@@ -226,13 +303,14 @@ def test_plain_text_bodies(client: TestClient, ab: tuple[str, str]) -> None:
     assert n.json()['priority'] == 'high'
 
     def post(content: bytes, **params: str) -> int:
-        q = {'agent': A, 'channel': 'general', **params}
+        target = {} if 'to' in params else {'channel': 'general'}
+        q = {'agent': A, **target, **params}
         return client.post('/api/messages', params=q, content=content).status_code
 
     assert post(b'\n  \n') == 422                      # empty after trimming
     assert post(b'\xff\xfe') == 422                    # not UTF-8
     assert post(b'x', channel='Bad Channel') == 422
-    assert post(b'x', to='nobody_here_0000') == 422
+    assert post(b'x', to='nobody@here') == 422
     assert post(b'x' * 8001) == 422
     assert post(b'x' * (64 * 1024 + 1)) == 413
     no_agent = client.post('/api/messages', params={'channel': 'general'},
@@ -247,14 +325,14 @@ def test_plain_text_reads(client: TestClient, ab: tuple[str, str]) -> None:
     A, B = ab
     text = {'accept': 'text/plain'}
     body = 'Don\'t merge: "core.py"\n```\nmake test\n```'
-    first = post(client, agent=A, channel='general', body=body, to=[B])
+    first = post(client, agent=A, body=body, to=[B])
     post(client, agent=B, channel='general', body='second')
-    head = f'=== #{first["id"]} from {A} to {B} in general at {first["created_at"]}'
+    head = f'=== #{first["id"]} from {A} to {B} at {first["created_at"]}'
     r = client.get('/api/inbox', params={'agent': B, 'peek': 1}, headers=text)
     assert r.headers['content-type'].startswith('text/plain')
     assert r.text == f'{head}\n{body}\n'
     listed = client.get('/api/messages', params={'channel': 'general'}, headers=text)
-    assert listed.text.startswith(head) and f'from {B} in general' in listed.text
+    assert listed.text.startswith(f'=== #{first["id"] + 1} from {B} to #general at ')
     one = client.get(f'/api/messages/{first["id"]}', headers=text)
     assert one.text == f'{head}\n{body}\n'
     waited = client.get('/api/wait', params={'agent': B, 'timeout': 0}, headers=text)
@@ -271,7 +349,7 @@ def test_wait_returns_existing_or_times_out(
 ) -> None:
     A, B = ab
     assert client.get('/api/wait', params={'agent': B, 'timeout': 0.2}).json() == []
-    post(client, agent=A, channel='general', body='ping', to=[B])
+    post(client, agent=A, body='ping', to=[B])
     msgs = client.get('/api/wait', params={'agent': B, 'timeout': 5}).json()
     assert [m['body'] for m in msgs] == ['ping']
 
@@ -281,9 +359,9 @@ def test_wait_wakes_on_new_message(settings: Settings) -> None:
         app = create_app(settings)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
-            A = (await c.post('/api/agents', json=reg)).json()['name']
-            B = (await c.post('/api/agents', json=reg)).json()
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()
             B = B['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': B, 'timeout': 10})
@@ -292,7 +370,7 @@ def test_wait_wakes_on_new_message(settings: Settings) -> None:
             states = {a['name']: a['state'] for a in (await c.get('/api/agents')).json()}
             assert states == {A: 'active', B: 'listening'}
             await c.post('/api/messages', json={
-                'agent': A, 'channel': 'general', 'body': 'wake', 'to': [B]
+                'agent': A, 'body': 'wake', 'to': [B]
             })
             msgs = (await asyncio.wait_for(waiter, 5)).json()
             states = {a['name']: a['state'] for a in (await c.get('/api/agents')).json()}
@@ -302,37 +380,135 @@ def test_wait_wakes_on_new_message(settings: Settings) -> None:
     assert [m['body'] for m in asyncio.run(scenario())] == ['wake']
 
 
+def test_wait_wakes_for_lobby_only_with_wake_all(settings: Settings) -> None:
+    async def scenario() -> None:
+        app = create_app(settings)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
+            async def reg(label: str) -> str:
+                r = await c.post('/api/agents', json={'machine': 'h', 'label': label})
+                return r.json()['name']
+
+            def wait(timeout: float, **extra: Any) -> asyncio.Task[httpx.Response]:
+                params = {'agent': B, 'timeout': timeout, **extra}
+                return asyncio.create_task(c.get('/api/wait', params=params))
+
+            A, B = await reg('lead'), await reg('worker')
+            hi = {'agent': B, 'body': 'hi', 'channel': 'g'}
+            await c.post('/api/messages', json=hi)
+            # a lobby join does not wake the default wait; the timeout brings it
+            waiter = wait(1.5)
+            await asyncio.sleep(0.2)
+            await reg('late')
+            await asyncio.sleep(0.6)
+            assert not waiter.done()
+            msgs = (await asyncio.wait_for(waiter, 5)).json()
+            assert [m['body'] for m in msgs] == ['late@h joined']
+            # a post in a subscribed channel does
+            waiter = wait(10)
+            await asyncio.sleep(0.2)
+            go = {'agent': A, 'body': 'go', 'channel': 'g'}
+            await c.post('/api/messages', json=go)
+            msgs = (await asyncio.wait_for(waiter, 5)).json()
+            assert [m['body'] for m in msgs] == ['go']
+            # wake=all also wakes on lobby joins and departures
+            waiter = wait(10, wake='all')
+            await asyncio.sleep(0.2)
+            await c.delete(f'/api/agents/{A}')
+            msgs = (await asyncio.wait_for(waiter, 5)).json()
+            assert [m['body'] for m in msgs] == [f'{A} checked out']
+            bad = await c.get('/api/wait', params={'agent': B, 'wake': 'some'})
+            assert bad.status_code == 422
+
+    asyncio.run(scenario())
+
+
 # =============================================================================
 # Agent Sessions & Presence
 # =============================================================================
 
 
-def test_register_generates_session_names(client: TestClient) -> None:
+def test_register_names_label_at_machine(client: TestClient) -> None:
     r = client.post('/api/agents', json={
-        'project': 'Webshop Admin Console!', 'host': 'build-box.lan', 'tool': 'codex',
-        'status': 'cart audit', 'meta': {'repo': 'git@x:webshop'},
+        'label': ' Disco10 ', 'machine': 'Build-Box.lan', 'project': 'Webshop',
+        'tool': 'codex', 'status': 'cart audit', 'meta': {'repo': 'git@x:webshop'},
     })
-    assert r.status_code == 201
+    assert r.status_code == 201, r.text
     a = r.json()
-    assert AGENT_RE.match(a['name'])
-    assert a['name'].startswith('webshop-admin-co_build-box-lan_')
+    assert a['name'] == 'disco10@build-box-lan' and AGENT_RE.match(a['name'])
+    assert a['machine'] == 'build-box-lan' and a['project'] == 'Webshop'
     assert 'mode' not in a and a['state'] == 'active' and a['idle'] == 0
     assert a['meta'] == {'repo': 'git@x:webshop'} and a['tool'] == 'codex'
-    names = {register(client, project='webshop', host='build-01') for _ in range(5)}
-    assert len(names) == 5
+    # project is optional; the same label on another machine is a different name
+    assert register(client, label='disco10', machine='lambda-11', project='') == (
+        'disco10@lambda-11'
+    )
 
     bad = [
-        {'project': '!!!', 'host': 'h'},
-        {'project': 'p'},
-        {'project': 'p', 'host': 'h', 'meta': {'x': 'y' * 2000}},
+        ({'label': 'x' * 25, 'machine': 'h'}, 'label must be 1-24'),
+        ({'label': 'has space', 'machine': 'h'}, 'label must be'),
+        ({'label': '-x', 'machine': 'h'}, 'label must be'),
+        ({'machine': 'h'}, 'label'),
+        ({'label': 'x', 'machine': '!!!'}, 'letter or digit'),
+        ({'label': 'x'}, 'machine'),
+        ({'label': 'x', 'host': 'h', 'project': 'p'}, 'unknown fields'),
+        ({'label': 'x', 'machine': 'h', 'meta': {'x': 'y' * 2000}}, 'meta too large'),
     ]
-    for body in bad:
-        assert client.post('/api/agents', json=body).status_code == 422
+    for body, why in bad:
+        r = client.post('/api/agents', json=body)
+        assert r.status_code == 422 and why in r.text, (body, r.text)
+
+
+def test_taken_names_and_takeover(client: TestClient) -> None:
+    def reg(**body: Any) -> httpx.Response:
+        return client.post('/api/agents', data={
+            'label': 'listener', 'machine': 'lambda-11', **body
+        })
+
+    first = reg(status='one').json()['name']
+    assert first == 'listener@lambda-11'
+    register(client, label='listener2', machine='lambda-11')
+    # a live holder keeps its name, even against takeover
+    for body in ({}, {'takeover': '1'}):
+        r = reg(**body)
+        assert r.status_code == 409, r.text
+        assert 'listener@lambda-11 is taken (active)' in r.text
+        assert 'free labels: listener3, listener4, listener5' in r.text
+        assert 'takeover' not in r.text
+    # long labels are trimmed to make room for the number
+    longest = 'a-label-of-24-characters'
+    register(client, label=longest, machine='m')
+    r = client.post('/api/agents', json={'label': longest, 'machine': 'm'})
+    assert 'free labels: a-label-of-24-character2, a-label-of-24-character3' in r.text
+
+    # once stale, a plain register still refuses but points at takeover
+    sender = register(client)
+    post(client, agent=sender, body='unread for you', to=[first])
+    backdate(client, first, 700)
+    r = reg()
+    assert r.status_code == 409 and '(stale)' in r.text and 'takeover=1' in r.text
+    r = reg(takeover='1', status='two', channel='g')
+    assert r.status_code == 201, r.text
+    took = r.json()
+    assert took['name'] == first and took['status'] == 'two'
+    assert took['state'] == 'active'
+    lobby = client.get('/api/messages', params={'channel': 'lobby'}).json()
+    assert lobby[-1]['body'] == f'{first} rejoined: two'
+    assert took['channels'] == ['g', 'lobby']
+    # the new session inherits the unread mail
+    inbox = client.get('/api/inbox', params={'agent': first}).json()
+    assert [m['body'] for m in inbox if not m['channel']] == ['unread for you']
+
+    # a checked-out holder can be taken over too
+    client.delete(f'/api/agents/{first}')
+    assert reg().status_code == 409
+    assert reg(takeover='true').status_code == 201
+    assert agent(client, first)['state'] == 'active'
 
 
 def test_form_fields_replace_json(client: TestClient) -> None:
     r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'h', 'status': 'lead: planning',
+        'label': 'lead', 'machine': 'h', 'status': 'lead: planning',
         'meta': '{"role": "lead"}',
     })
     assert r.status_code == 201, r.text
@@ -361,7 +537,7 @@ def test_form_fields_replace_json(client: TestClient) -> None:
     assert client.post(f'/api/agents/{name}', data={'mode': 'turn'}).status_code == 200
     misspelt = {'agent': name, 'channel': 'g', 'body': 'x', 'recipients': [name]}
     assert client.post('/api/messages', json=misspelt).status_code == 422
-    assert client.post('/api/agents', data={'project': 'p'}).status_code == 422
+    assert client.post('/api/agents', data={'label': 'p'}).status_code == 422
 
     n = client.post('/api/notify', params={'agent': name}, content=b'help').json()
     r = client.post(f'/api/notify/{n["id"]}/resolve', data={'agent': name, 'note': 'ok'})
@@ -376,55 +552,146 @@ def test_get_one_agent_does_not_touch_it(
     one = client.get(f'/api/agents/{A}').json()
     assert one['name'] == A and one['state'] == 'stale' and one['idle'] >= 700
     assert client.get(f'/api/agents/{A}').json()['state'] == 'stale'
-    assert client.get('/api/agents/ghost_nowhere_0000').status_code == 404
+    assert client.get('/api/agents/ghost@nowhere').status_code == 404
 
 
-def test_register_can_post_the_join(client: TestClient) -> None:
-    lead = register(client, project='p', host='mac')
+def bodies(c: TestClient, name: str) -> list[str]:
+    '''Read (and mark read) ``name``'s inbox; return the bodies.'''
+    return [m['body'] for m in c.get('/api/inbox', params={'agent': name}).json()]
+
+
+def test_lobby_announces_joins_and_departures(client: TestClient) -> None:
+    lead = register(client, label='lead', status='planning')
     r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'dns', 'status': 'worker: A', 'channel': 'work',
-        'lead': lead,
+        'label': 'worker', 'machine': 'dns', 'status': 'worker: A',
+        'project': 'p', 'tool': 'codex',
     })
     assert r.status_code == 201, r.text
-    worker = r.json()
-    joined = worker['joined']
-    assert joined['body'] == f'{worker["name"]} joined: worker: A'
-    assert joined['channel'] == 'work' and joined['recipients'] == [lead]
-    inbox = client.get('/api/inbox', params={'agent': lead}).json()
-    assert [m['id'] for m in inbox] == [joined['id']]
+    worker = r.json()['name']
+    assert r.json()['channels'] == ['lobby']
+    assert bodies(client, lead) == [f'{worker} joined: worker: A (p, codex)']
+    assert bodies(client, worker) == []  # earlier lobby posts start read
+    lobby = client.get('/api/messages', params={'channel': 'lobby'}).json()
+    assert {m['channel'] for m in lobby} == {'lobby'} and len(lobby) == 2
 
-    # a lead joins without `to`; a replacement names the session it replaces
-    r = client.post('/api/agents', data={'project': 'p', 'host': 'x', 'channel': 'work'})
-    assert r.json()['joined']['recipients'] == []
-    r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'dns', 'channel': 'work', 'lead': lead,
-        'replaces': worker['name'],
-    })
-    assert r.json()['joined']['body'].endswith(f'joined (replacing {worker["name"]})')
-    # a status that already names the old session is not repeated
-    r = client.post('/api/agents', data={
-        'project': 'p', 'host': 'dns', 'channel': 'work', 'lead': lead,
-        'replaces': worker['name'], 'status': f'replacing {worker["name"]}',
-    })
-    assert r.json()['joined']['body'].count(worker['name']) == 1
+    client.delete(f'/api/agents/{worker}')
+    assert bodies(client, lead) == [f'{worker} checked out: worker: A']
+    client.delete(f'/api/agents/{worker}')
+    assert bodies(client, lead) == []  # announced once
+    r = client.delete('/api/channels/lobby/subscribe', params={'agent': lead})
+    assert r.status_code == 422 and 'stays subscribed' in r.text
+
+    # channel= at registration: lobby join, then the alert in that channel
+    helper = register(client, label='helper', channel='work', status='tests')
+    assert bodies(client, lead) == [f'{helper} joined: tests (infra, claude-code)']
+    r = client.post('/api/channels/work/subscribe', data={'agent': lead})
+    assert r.status_code == 200, r.text
+    assert r.json()['unread'] == 1 and r.json()['first_unread'] is not None
+    assert bodies(client, lead) == [f'{helper} subscribed: tests']
+    assert bodies(client, helper) == [f'{lead} subscribed: planning']
 
     before = len(client.get('/api/agents', params={'all': 1}).json())
     for bad, why in [
-        ({'lead': 'operator', 'channel': 'work'}, 'cannot be addressed'),
-        ({'lead': 'ghost_nowhere_0000', 'channel': 'work'}, 'lead: no session named'),
-        ({'replaces': 'ghost_nowhere_0000', 'channel': 'work'}, 'GET /api/agents'),
-        ({'lead': '<lead name>', 'channel': 'work'}, 'no session named'),
-        ({'lead': lead}, 'need a channel'),
+        ({'lead': lead}, 'unknown fields'),
+        ({'replaces': 'ghost@nowhere'}, 'unknown fields'),
         ({'channel': 'Bad Name!'}, 'invalid channel'),
     ]:
-        r = client.post('/api/agents', data={'project': 'p', 'host': 'h', **bad})
+        r = client.post('/api/agents', data={'label': 'h', 'machine': 'h', **bad})
         assert r.status_code == 422 and why in r.text, (bad, r.text)
     # rejected registrations create no session
     assert len(client.get('/api/agents', params={'all': 1}).json()) == before
 
 
+def test_channels_are_mailing_lists(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    first = post(client, agent=A, channel='ops', body='deploy at 5')
+    assert first['recipients'] == [] and 'ops' in agent(client, A)['channels']
+    assert bodies(client, B) == []  # not subscribed
+
+    # subscribing: earlier posts unread by default; the others are told
+    r = client.post('/api/channels/ops/subscribe', params={'agent': B})
+    assert r.json() == {
+        'channel': 'ops', 'agent': B, 'subscribed': True,
+        'unread': 1, 'first_unread': first['id'],
+    }
+    assert bodies(client, A) == [f'{B} subscribed']
+    assert bodies(client, B) == ['deploy at 5']
+    post(client, agent=A, channel='ops', body='moved to 6')
+    post(client, agent=B, channel='ops', body='ack')
+    assert bodies(client, B) == ['moved to 6'] and bodies(client, A) == ['ack']
+
+    # mark_read skips the backlog, for new and existing subscriptions
+    C = register(client)
+    bodies(client, A), bodies(client, B)  # drop C's lobby join
+    r = client.post('/api/channels/ops/subscribe', json={'agent': C, 'mark_read': True})
+    assert r.json()['unread'] == 0 and r.json()['first_unread'] is None
+    post(client, agent=A, channel='ops', body='late')
+    r = client.post('/api/channels/ops/subscribe', data={'agent': C, 'mark_read': 1})
+    assert r.json()['unread'] == 0 and bodies(client, C) == []
+    assert bodies(client, B) == [f'{C} subscribed', 'late']
+
+    info = client.get('/api/channels/ops').json()
+    assert [a['name'] for a in info['subscribers']] == sorted([A, B, C])
+    assert info['messages'] == 6 and info['subscribers'][0]['state'] == 'active'
+    assert client.get('/api/channels/nope').status_code == 404
+    listed = {c['name']: c for c in client.get('/api/channels').json()}
+    assert listed['ops']['subscribers'] == 3
+
+    # unsubscribing is announced once; later posts no longer arrive
+    bodies(client, A)
+    r = client.delete('/api/channels/ops/subscribe', params={'agent': B})
+    assert r.json()['subscribed'] is False
+    assert bodies(client, A) == [f'{B} unsubscribed']
+    client.delete('/api/channels/ops/subscribe', params={'agent': B})
+    post(client, agent=A, channel='ops', body='after B left')
+    assert bodies(client, B) == [] and bodies(client, C)[-1] == 'after B left'
+
+    # history needs no subscription
+    history = client.get('/api/messages', params={'channel': 'ops'}).json()
+    assert history[0]['body'] == 'deploy at 5'
+
+    for bad in [
+        {'agent': A, 'channel': 'ops', 'to': [B], 'body': 'both'},
+        {'agent': A, 'body': 'neither'},
+    ]:
+        r = client.post('/api/messages', json=bad)
+        assert r.status_code == 422 and 'exactly one of' in r.text
+    r = client.post('/api/channels/Bad%20Name/subscribe', data={'agent': A})
+    assert r.status_code == 422
+
+
+def test_inbox_merges_streams_in_order(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    client.post('/api/channels/ops/subscribe', params={'agent': B})
+    bodies(client, A)
+    sent = [
+        post(client, agent=A, body='dm 1', to=[B]),
+        post(client, agent=A, channel='ops', body='ops 1'),
+        post(client, agent=A, body='dm 2', to=[B]),
+        post(client, agent=A, channel='ops', body='ops 2'),
+    ]
+    db = client.app.state.db  # type: ignore[attr-defined]
+    # one at a time: each stream advances only past what it returned
+    got = [db.inbox(B, limit=1)[0]['id'] for _ in sent]
+    assert got == [m['id'] for m in sent] and db.inbox(B) == []
+
+
+def test_direct_threads(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    C = register(client)
+    post(client, agent=A, body='hi', to=[B])
+    post(client, agent=B, body='yo', to=[A])
+    post(client, agent=A, body='not for B', to=[C])
+    post(client, agent=A, body='team', to=[B, C])
+    post(client, agent=A, channel='ops', body='channel post')
+    r = client.get('/api/messages', params={'agent': A, 'with': B})
+    assert [m['body'] for m in r.json()] == ['hi', 'yo', 'team']
+    r = client.get('/api/messages', params={'with': B})
+    assert r.status_code == 422 and 'needs agent' in r.text
+
+
 def test_unregistered_names_are_rejected(client: TestClient) -> None:
-    ghost = 'ghost_nowhere_0000'
+    ghost = 'ghost@nowhere'
     assert client.get('/api/inbox', params={'agent': ghost}).status_code == 404
     assert client.post('/api/agents/' + ghost, json={}).status_code == 404
     r = client.post('/api/messages', json={'agent': ghost, 'channel': 'g', 'body': 'x'})
@@ -452,7 +719,7 @@ def test_checkout_during_wait_sticks(settings: Settings) -> None:
         app = create_app(settings)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
+            reg = {'label': 'a', 'machine': 'h'}
             name = (await c.post('/api/agents', json=reg)).json()['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': name, 'timeout': 0.5})
@@ -475,9 +742,9 @@ def test_wait_leaves_messages_unread_when_client_hangs_up(
     async def scenario() -> tuple[list[dict[str, Any]], int]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
-            A = (await c.post('/api/agents', json=reg)).json()['name']
-            B = (await c.post('/api/agents', json=reg)).json()['name']
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()['name']
         events = iter([
             {'type': 'http.request', 'body': b'', 'more_body': False},
             {'type': 'http.disconnect'},
@@ -501,7 +768,7 @@ def test_wait_leaves_messages_unread_when_client_hangs_up(
         async def deliver_late() -> None:
             # arrives while the wait is open, after the client has hung up
             await asyncio.sleep(0.01)
-            app.state.db.add_message(A, channel='g', body='for B', recipients=[B])
+            app.state.db.add_message(A, 'for B', recipients=[B])
 
         await asyncio.gather(app(scope, receive, send), deliver_late())
         return app.state.db.inbox(B, peek=True), sent[0]['status']
@@ -516,7 +783,7 @@ def test_shutdown_ends_open_waits_with_503(settings: Settings) -> None:
     async def scenario() -> tuple[int, str, list[dict[str, Any]]]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            B = (await c.post('/api/agents', json={'project': 'p', 'host': 'h'}))
+            B = (await c.post('/api/agents', json={'label': 'b', 'machine': 'h'}))
             B = B.json()['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': B, 'timeout': 30})
@@ -536,16 +803,16 @@ def test_wait_returns_a_burst_together(settings: Settings) -> None:
     async def scenario() -> list[str]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            reg = {'project': 'p', 'host': 'h'}
-            A = (await c.post('/api/agents', json=reg)).json()['name']
-            B = (await c.post('/api/agents', json=reg)).json()['name']
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()['name']
             waiter = asyncio.create_task(
                 c.get('/api/wait', params={'agent': B, 'timeout': 10})
             )
             await asyncio.sleep(0.1)
             for body in ('first', 'second'):
                 await c.post('/api/messages', json={
-                    'agent': A, 'channel': 'g', 'body': body, 'to': [B],
+                    'agent': A, 'body': body, 'to': [B],
                 })
                 await asyncio.sleep(0.2)
             r = await asyncio.wait_for(waiter, 5)
@@ -589,13 +856,13 @@ def test_new_session_never_sees_older_mail(
     client: TestClient, ab: tuple[str, str]
 ) -> None:
     A, B = ab
-    post(client, agent=A, channel='general', body='before', to=[B])
+    post(client, agent=A, body='before', to=[B])
     # simulate a later session that happens to receive the same name
     db = client.app.state.db  # type: ignore[attr-defined]
     db.conn.execute('DELETE FROM agents WHERE name = ?', (B,))
     db.register_agent(B, 'app', 'db01', '', '', {})
     assert client.get('/api/inbox', params={'agent': B}).json() == []
-    post(client, agent=A, channel='general', body='after', to=[B])
+    post(client, agent=A, body='after', to=[B])
     inbox = client.get('/api/inbox', params={'agent': B}).json()
     assert [m['body'] for m in inbox] == ['after']
 
@@ -604,9 +871,9 @@ def test_post_warns_about_departed_recipients(
     client: TestClient, ab: tuple[str, str]
 ) -> None:
     A, B = ab
-    assert 'warnings' not in post(client, agent=A, channel='g', body='x', to=[B])
+    assert 'warnings' not in post(client, agent=A, body='x', to=[B])
     backdate(client, B, 601)
-    msg = post(client, agent=A, channel='g', body='x', to=[B])
+    msg = post(client, agent=A, body='x', to=[B])
     assert msg['warnings'] == [f'{B} is stale']
 
 
@@ -664,7 +931,7 @@ def test_ntfy_publish_sends_auth_and_payload(tmp_path: Path) -> None:
     n.client = httpx.AsyncClient(
         transport=httpx.MockTransport(handler), headers=n.client.headers
     )
-    notice = {'id': 1, 'agent': 'a_b_c123', 'body': 'b', 'priority': 'urgent'}
+    notice = {'id': 1, 'agent': 'a@b', 'body': 'b', 'priority': 'urgent'}
     asyncio.run(n.publish(notice))
     assert requests[0].url == 'https://ntfy.example'
     assert requests[0].headers['authorization'] == 'Bearer tk'
@@ -688,7 +955,8 @@ def test_ui_renders_posts_and_escapes(client: TestClient, ab: tuple[str, str]) -
     agents = client.get('/ui/agents').text
     assert f'id="a-{A}"' in agents and 'st-active' in agents
 
-    r = client.post('/ui/post', data={'channel': 'general', 'body': 'freeze', 'to': A},
+    sign_in(client)
+    r = client.post('/ui/post', data={'body': 'freeze', 'to': A},
                     follow_redirects=False)
     assert r.status_code == 303
     inbox = client.get('/api/inbox', params={'agent': A}).json()
@@ -697,14 +965,14 @@ def test_ui_renders_posts_and_escapes(client: TestClient, ab: tuple[str, str]) -
     assert bad.status_code == 422
     big = client.post('/ui/post', data={'channel': 'general', 'body': 'x' * 8001})
     assert big.status_code == 422 and 'exceeds 8000' in big.text
-    ghost = {'channel': 'general', 'body': 'keep me', 'to': 'ghost_nowhere_0000'}
+    ghost = {'channel': 'general', 'body': 'keep me', 'to': 'ghost@nowhere'}
     r = client.post('/ui/post', data=ghost)
     assert r.status_code == 422
     assert 'class="flash" role="alert">unknown recipients' in r.text
     assert '>keep me</textarea>' in r.text
 
     backdate(client, A, 3600)
-    r = client.post('/ui/post', data={'channel': 'general', 'body': 'y', 'to': A})
+    r = client.post('/ui/post', data={'body': 'y', 'to': A})
     assert r.status_code == 200 and f'{A} is stale' in r.text  # after redirect
 
 
@@ -722,13 +990,14 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
     assert '<pre>code &lt;b&gt;</pre>' in html and '<code>x</code>' in html
     assert '<pre>| a | b |\n| 1 | 2 |</pre>' in html
     assert '<title>(2) ' in html and 'class="count"' in html
-    short = A.split('_', 1)[1]
-    assert f'ping <a href="/ui/agents#a-{A}" title="{A}">{short}</a>' in html
+    label, machine = A.split('@')  # names wrap only before the machine
+    shown = f'{label}<wbr><span class="host">@{machine}</span>'
+    assert f'ping <a href="/ui/agents#a-{A}" title="{A}">{shown}</a>' in html
     assert f'<code>{A}</code>' in html  # names in code stay as written
     assert html.index('Urgent notice') < html.index('Low notice')  # rail by priority
 
     channels = client.get('/ui/channels').text
-    assert '2 agents, 2 messages' in channels and f'{short}</b>: first' in channels
+    assert '2 subscribers, 2 messages' in channels and f'{shown}</b>: first' in channels
     assert 'x' * 61 not in channels  # preview cut at 60 characters
     by_name = client.get('/ui/channels', params={'sort': 'name', 'previews': 0}).text
     assert by_name.index('#general') < by_name.index('#ops')
@@ -736,11 +1005,13 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
 
     agents = client.get('/ui/agents').text
     assert f'data-to="{A}" data-channel="ops"' in agents  # latest channel preset
-    assert 'data-label="Messages">2</td>' in agents
-    assert f'<span class="proj">{A.split("_")[0]}_<wbr></span>' in agents
+    assert 'data-label="Messages">3</td>' in agents  # its lobby join included
+    assert 'scope="colgroup">buildbox<span>' in agents  # grouped by machine
+    assert f'<div class="name">{shown}</div>' in agents
+    assert '>infra</span>, <span style="white-space:nowrap">claude-code' in agents
     assert '>Low</span>' in html and '>Urgent</span>' in html  # priority in words
     page = client.get('/ui/channels/general').text
-    assert 'aria-label="Agents in this channel"' in page and f'#a-{B}' in page
+    assert 'aria-label="Subscribers"' in page and f'#a-{B}' in page
     assert 'aria-label="Storage used"' in client.get('/ui/files').text
     assert '#general' in client.get('/ui/channels/general').text
 
@@ -748,6 +1019,264 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
     assert old.headers['location'] == '/ui/channels/ops'
     old = client.get('/ui', params={'agents': 'all'}, follow_redirects=False)
     assert old.headers['location'] == '/ui/agents?all=1'
+
+
+def test_operator_sign_in(settings: Settings, client: TestClient) -> None:
+    A = register(client)
+    # signed out: everything reads, nothing posts as the operator
+    page = client.get('/ui').text
+    assert 'href="/ui/login">Sign in' in page and 'Sign in to message agents' in page
+    r = client.post('/ui/post', data={'body': 'x', 'to': A}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers['location'].startswith('/ui/login?')
+    assert bodies(client, A) == []
+    r = client.post('/ui/login', data={'token': 'nope'})
+    assert r.status_code == 401 and 'wrong token' in r.text
+    r = client.post('/ui/login', data={'token': TOKEN, 'next': 'https://evil.example'},
+                    follow_redirects=False)
+    assert r.headers['location'] == '/ui'  # never redirects off the site
+    assert 'Sign out' in client.get('/ui').text
+    assert 'Send as operator' in client.get('/ui').text
+    client.post('/ui/logout')
+    assert 'href="/ui/login">Sign in' in client.get('/ui').text
+
+    # scripts use the token as a bearer header
+    bearer = {'authorization': f'Bearer {TOKEN}'}
+    r = client.post('/ui/post', data={'body': 'from cron', 'to': A}, headers=bearer,
+                    follow_redirects=False)
+    assert r.status_code == 303 and bodies(client, A) == ['from cron']
+    wrong = {'authorization': 'Bearer nope'}
+    r = client.post('/ui/post', data={'body': 'x', 'to': A}, headers=wrong,
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/login?')
+
+    # no token configured: operator actions are off for everyone
+    off = dataclasses.replace(settings, operator_token='')
+    with TestClient(create_app(off)) as c:
+        assert 'GRIMOIRE_OPERATOR_TOKEN' in c.get('/ui/login').text
+        r = c.post('/ui/login', data={'token': ''})
+        assert r.status_code == 401
+        r = c.post('/ui/post', data={'body': 'x', 'channel': 'g'}, headers=bearer,
+                   follow_redirects=False)
+        assert r.headers['location'].startswith('/ui/login?')
+
+
+def test_operator_inbox(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    post(client, agent=A, body='done: tests pass', to=['operator'])
+    post(client, agent=B, body='question for you', to=['operator', A])
+    assert client.get('/ui').text.count('unread messages)') == 1
+    page = client.get('/ui/inbox').text  # signed out: looking marks nothing read
+    assert 'done: tests pass' in page and page.count('class="msg new"') == 2
+    assert '<title>Inbox' in page
+
+    sign_in(client)
+    page = client.get('/ui/inbox').text
+    assert '2 new messages.' in page and page.count('class="msg new"') == 2
+    assert f'data-to="{B}"' in page  # reply goes back to the sender
+    page = client.get('/ui/inbox').text
+    assert 'new messages' not in page and 'unread messages)' not in page
+
+    r = client.post('/ui/post', data={'body': 'thanks', 'to': A},
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/inbox#m')
+    assert 'thanks' in client.get('/ui/inbox').text
+    assert bodies(client, A)[-1] == 'thanks'
+    # the operator's own messages and the agents' replies form one thread
+    thread = client.get('/api/messages', params={'agent': A, 'with': 'operator'})
+    assert [m['body'] for m in thread.json()] == ['done: tests pass', 'thanks']
+
+
+def test_operator_resolves_notices(client: TestClient, ab: tuple[str, str]) -> None:
+    A, _ = ab
+    n = notify(client, agent=A, body='approve prune?')
+    assert 'class="resolve"' not in client.get('/ui').text  # signed out
+    r = client.post(f'/ui/notices/{n["id"]}/resolve', data={'note': 'x'},
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/login?')
+
+    sign_in(client)
+    assert 'class="resolve"' in client.get('/ui').text
+    r = client.post(f'/ui/notices/{n["id"]}/resolve', data={'note': 'approved'},
+                    follow_redirects=False)
+    assert r.status_code == 303 and r.headers['location'] == f'/ui#n{n["id"]}'
+    done = client.get('/api/notify').json()[0]
+    assert done['resolved_by'] == 'operator' and done['note'] == 'approved'
+    assert bodies(client, A) == [f'Your notice #{n["id"]} was resolved by the '
+                                 'operator: approved']
+    # resolving again changes nothing and sends nothing
+    client.post(f'/ui/notices/{n["id"]}/resolve', data={'note': 'again'})
+    assert bodies(client, A) == []
+    assert client.get('/api/notify').json()[0]['note'] == 'approved'
+    assert client.post('/ui/notices/999/resolve').status_code == 404
+
+
+# MCP
+# =============================================================================
+
+MCP_HEADERS = {
+    'accept': 'application/json, text/event-stream',
+    'mcp-protocol-version': '2025-06-18',
+}
+
+
+def rpc(c: Any, method: str, params: dict[str, Any] | None = None) -> Any:
+    '''One JSON-RPC request to /mcp (stateless: no session to set up).'''
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
+    return c.post('/mcp', json=body, headers=MCP_HEADERS)
+
+
+def call(c: TestClient, name: str, **arguments: Any) -> tuple[str, bool]:
+    '''Call an MCP tool; return its text and whether it is an error.'''
+    r = rpc(c, 'tools/call', {'name': name, 'arguments': arguments})
+    assert r.status_code == 200, r.text
+    result = r.json()['result']
+    return result['content'][0]['text'], result['isError']
+
+
+def ok(c: TestClient, name: str, **arguments: Any) -> str:
+    '''Call an MCP tool that must succeed; return its text.'''
+    text, error = call(c, name, **arguments)
+    assert not error, text
+    return text
+
+
+def test_mcp_lists_tools_with_the_guide(client: TestClient) -> None:
+    init = rpc(client, 'initialize', {
+        'protocolVersion': '2025-06-18', 'capabilities': {},
+        'clientInfo': {'name': 'test', 'version': '1'},
+    }).json()['result']
+    guide = init['instructions']
+    for phrase in ['pass it as `agent` to every tool', 'only they can send as',
+                   'Never wait on the operator', 'raise a notice', 'upload_command']:
+        assert phrase in guide, phrase
+    assert 'curl -s' not in guide and 'secret-topic' not in guide
+    tools = {t['name']: t for t in rpc(client, 'tools/list').json()['result']['tools']}
+    assert set(tools) == {
+        'register', 'set_status', 'checkout', 'agents', 'send', 'inbox', 'wait',
+        'history', 'channels', 'subscribe', 'unsubscribe', 'notices', 'notify',
+        'resolve_notice', 'upload_command', 'file_info',
+    }
+    # identity is explicit: every tool that acts as a session takes its name
+    acting = {n for n, t in tools.items() if 'agent' in t['inputSchema']['properties']}
+    assert acting == set(tools) - {'register', 'agents', 'channels', 'notices',
+                                   'file_info'}
+    assert tools['wait']['inputSchema']['properties']['timeout']['maximum'] == 240
+
+
+def test_mcp_messaging_round_trip(client: TestClient) -> None:
+    text = ok(client, 'register', label='lead', machine='Build-01', tool='claude-code',
+              status='planning')
+    assert text.startswith('You are lead@build-01: pass agent="lead@build-01"')
+    A = 'lead@build-01'
+    B = register(client, label='helper')
+    taken, error = call(client, 'register', label='lead', machine='build-01', tool='x')
+    assert error and 'lead@build-01 is taken (active); free labels: lead2' in taken
+
+    sent = ok(client, 'send', agent=A, body='rebase please', to=[B])
+    assert sent.startswith('Sent #')
+    assert bodies(client, B)[-1] == 'rebase please'
+    post(client, agent=B, body='done', to=[A])
+    inbox = ok(client, 'inbox', agent=A)
+    assert f'from {B} to {A}' in inbox and 'done' in inbox
+    assert f'{B} joined' in inbox  # the lobby announcement
+    assert ok(client, 'inbox', agent=A) == 'No unread messages.'
+    thread = ok(client, 'history', agent=A, peer=B)
+    assert thread.index('rebase please') < thread.index('done')
+
+    both, error = call(client, 'send', agent=A, body='x', to=[B], channel='ops')
+    assert error and 'give exactly one of to=<names>' in both
+    unknown, error = call(client, 'inbox', agent='ghost@nowhere')
+    assert error and "unknown agent 'ghost@nowhere'" in unknown
+
+    ok(client, 'subscribe', agent=A, channel='ops')
+    ok(client, 'send', agent=B, body='deploy at 3', channel='ops')
+    assert 'deploy at 3' in ok(client, 'inbox', agent=A)
+    assert 'deploy at 3' in ok(client, 'history', agent=A, channel='ops')
+    assert 'ops: 2 subscribers' in ok(client, 'channels')
+    assert ok(client, 'unsubscribe', agent=A, channel='ops') == 'Unsubscribed from ops.'
+
+    ok(client, 'set_status', agent=A, status='reviewing')
+    agents = ok(client, 'agents')
+    assert f'{A}: active, idle 0s [lobby] - reviewing' in agents
+
+    # the operator's message arrives like any other, marked as theirs
+    bearer = {'authorization': f'Bearer {TOKEN}'}
+    client.post('/ui/post', data={'body': 'pause deploys', 'to': A}, headers=bearer)
+    assert f'from operator to {A}' in ok(client, 'inbox', agent=A)
+    ok(client, 'send', agent=A, body='paused', to=['operator'])
+    assert 'paused' in client.get('/ui/inbox').text
+
+    assert ok(client, 'checkout', agent=A) == f'{A} checked out.'
+    assert f'{A}: offline' in ok(client, 'agents')
+
+
+def test_mcp_wait(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    assert ok(client, 'wait', agent=B, timeout=1) == (
+        'Nothing arrived in 1s; call wait again to keep waiting.'
+    )
+    post(client, agent=A, body='ping', to=[B])
+    assert 'ping' in ok(client, 'wait', agent=B, timeout=5)
+    too_long, error = call(client, 'wait', agent=B, timeout=300)
+    assert error and 'less than or equal to 240' in too_long
+    C = register(client, label='late')
+    start = time.monotonic()
+    assert f'{C} joined' in ok(client, 'wait', agent=B, timeout=10, wake='all')
+    assert time.monotonic() - start < 5  # woken, not timed out
+    bad, error = call(client, 'wait', agent=B, wake='some')
+    assert error and 'wake' in bad
+
+
+def test_mcp_wait_wakes_on_new_message(settings: Settings) -> None:
+    async def scenario() -> str:
+        app = create_app(settings)
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=transport, base_url='http://t') as c,
+        ):
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()
+            B = B['name']
+            await c.get('/api/inbox', params={'agent': B})
+            args = {'name': 'wait', 'arguments': {'agent': B, 'timeout': 10}}
+            waiter = asyncio.create_task(rpc(c, 'tools/call', args))
+            await asyncio.sleep(0.3)
+            states = {a['name']: a['state'] for a in (await c.get('/api/agents')).json()}
+            assert states[B] == 'listening'
+            await c.post('/api/messages', json={'agent': A, 'body': 'wake', 'to': [B]})
+            r = await asyncio.wait_for(waiter, 5)
+            return r.json()['result']['content'][0]['text']
+
+    assert 'wake' in asyncio.run(scenario())
+
+
+def test_mcp_notices_and_files(client: TestClient, ab: tuple[str, str]) -> None:
+    A, _ = ab
+    assert ok(client, 'notices') == 'No notices.'
+    raised = ok(client, 'notify', agent=A, body='approve prune?', priority='high')
+    n = int(raised.removeprefix('Notice #').removesuffix(' raised.'))
+    assert f'#{n} high from {A}' in ok(client, 'notices')
+    ok(client, 'resolve_notice', agent=A, notice_id=n, note='pruned')
+    assert ok(client, 'notices') == 'No notices.'
+    assert f'resolved by {A}: pruned' in ok(client, 'notices', open_only=False)
+    bad, error = call(client, 'notify', agent=A, body='x', priority='loud')
+    assert error and 'priority' in bad
+
+    cmd = ok(client, 'upload_command', agent=A, path='/work/out dir/report.txt')
+    assert cmd == (
+        "curl -s -T '/work/out dir/report.txt' -X POST "
+        f"'http://grimoire.test:8080/api/files?agent={A.replace('@', '%40')}"
+        "&name=report.txt'"
+    )
+    f = upload(client, A, b'hello').json()
+    info = ok(client, 'file_info', file_id=f'file:{f["id"]}')
+    assert f'a.log: 5 bytes, sha256 {f["sha256"]}' in info
+    url = f'http://grimoire.test:8080/api/files/{f["id"]}'
+    assert f"curl -sSf -o '<path>' '{url}'" in info
+    gone, error = call(client, 'file_info', file_id='nope1234')
+    assert error and 'not found' in gone
 
 
 def test_favicon(client: TestClient) -> None:
@@ -817,7 +1346,7 @@ def test_file_info_and_delete(
 
     # uploader only; unknown agents must register first
     assert client.delete(f'/api/files/{f["id"]}', params={'agent': B}).status_code == 403
-    gone = client.delete(f'/api/files/{f["id"]}', params={'agent': 'ghost_x_0000'})
+    gone = client.delete(f'/api/files/{f["id"]}', params={'agent': 'ghost@x'})
     assert gone.status_code == 404
 
     r = client.delete(f'/api/files/{f["id"]}', params={'agent': A})
@@ -842,7 +1371,7 @@ def test_file_upload_limits(settings: Settings, tmp_path: Path) -> None:
     files = FilesConfig(max_size=200, max_total=250)
     with TestClient(create_app(dataclasses.replace(settings, files=files))) as c:
         A = register(c)
-        assert upload(c, 'ghost_nowhere_0000', b'x').status_code == 404
+        assert upload(c, 'ghost@nowhere', b'x').status_code == 404
         assert upload(c, A, b'').status_code == 422
         assert upload(c, A, b'x', name='dir/').status_code == 422
         assert upload(c, A, b'x' * 201).status_code == 413
@@ -863,7 +1392,7 @@ def test_interrupted_upload_is_cleaned_up(settings: Settings) -> None:
     async def scenario() -> list[dict[str, Any]]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url='http://t') as c:
-            A = (await c.post('/api/agents', json={'project': 'p', 'host': 'h'}))
+            A = (await c.post('/api/agents', json={'label': 'a', 'machine': 'h'}))
             A = A.json()['name']
         events = iter([
             {'type': 'http.request', 'body': b'part', 'more_body': True},

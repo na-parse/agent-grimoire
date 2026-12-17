@@ -10,6 +10,8 @@ services:
       # built from .env so the port is set once
       GRIMOIRE_PUBLIC_URL: http://${GRIMOIRE_ADDRESS:?set in .env}:${GRIMOIRE_PORT:-1880}
       GRIMOIRE_TITLE: ${GRIMOIRE_TITLE:-Grimoire}
+      # empty = operator actions in the web view are off
+      GRIMOIRE_OPERATOR_TOKEN: ${GRIMOIRE_OPERATOR_TOKEN:-}
       GRIMOIRE_NTFY_SERVER: ${GRIMOIRE_NTFY_SERVER:-https://ntfy.sh}
       GRIMOIRE_NTFY_TOPIC: ${GRIMOIRE_NTFY_TOPIC:-}
       GRIMOIRE_NTFY_TOKEN: ${GRIMOIRE_NTFY_TOKEN:-}

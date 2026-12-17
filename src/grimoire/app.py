@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -15,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
@@ -24,20 +27,43 @@ from fastapi.responses import (
     RedirectResponse,
     Response,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from starlette.requests import ClientDisconnect
 
-from .config import AGENT_RE, BODY_MAX, CHANNEL_RE, OPERATOR, Settings, load_settings
+from .config import (
+    AGENT_RE,
+    BODY_MAX,
+    CHANNEL_RE,
+    LABEL_MAX,
+    LABEL_RE,
+    LOBBY,
+    MACHINE_MAX,
+    OPERATOR,
+    Settings,
+    load_settings,
+)
 from .db import GrimoireDB
 from .files import FileStore
-from .instructions import NOTICE_MAX, render_instructions
+from .instructions import NOTICE_MAX, render_instructions, render_mcp_instructions
 from .ntfy import NtfyNotifier
+from .tools import build_mcp
 from .ui import (
     FAVICON_SVG,
+    Nav,
     render_agents,
     render_channel,
     render_channels,
     render_files,
+    render_inbox,
+    render_login,
     render_overview,
 )
 
@@ -51,7 +77,7 @@ META_MAX = 2000
 NAME_CHARS = string.ascii_lowercase + string.digits
 LIVE = ('listening', 'active')
 BAD_NAME = 'invalid agent name; register with POST /api/agents to get one'
-SESSION_HINT = 'take the exact name from GET /api/agents, or leave the field out'
+BAD_CHANNEL = 'invalid channel name; use a-z0-9_.- (max 64)'
 # Default sidebar/list cap for the operator UI
 UI_AGENTS = 30
 # Stale/offline sessions stay in the default agent list this long
@@ -61,15 +87,20 @@ FILES_GC_INTERVAL = 600.0
 FILE_ID_LEN = 8
 # Largest message/notice request body read (bytes); covers BODY_MAX in any encoding
 REQUEST_MAX = 64 * 1024
+# Operator sign-in: a browser cookie derived from the token, kept this long
+SESSION_COOKIE = 'grimoire_operator'
+SESSION_DAYS = 30
+SIGN_IN_FIRST = 'sign in as the operator first'
 
 
 def _slug(text: str) -> str:
-    '''Lowercase ``a-z0-9-`` form of ``text`` (max 16 chars) for session names.'''
-    return re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')[:16].strip('-')
+    '''Lowercase ``a-z0-9-`` form of a host name for session names.'''
+    slug = re.sub(r'[^a-z0-9]+', '-', text.lower()).strip('-')
+    return slug[:MACHINE_MAX].strip('-')
 
 
 def _token(length: int) -> str:
-    '''Random ``a-z0-9`` string (session name suffixes, file ids).'''
+    '''Random ``a-z0-9`` string (file ids).'''
     return ''.join(secrets.choice(NAME_CHARS) for _ in range(length))
 
 
@@ -79,13 +110,21 @@ def _names(csv: str) -> list[str]:
 
 
 def _as_text(msgs: list[dict[str, Any]]) -> str:
-    '''Messages as plain text: a ``=== #<id> from ... at ...`` line, then the body.'''
+    '''Messages as plain text: a ``=== #<id> from ... to ... at ...`` line, then
+    the body. ``to`` is ``#<channel>`` or the recipients (older posts: both).'''
     blocks = []
     for m in msgs:
-        to = f' to {",".join(m["recipients"])}' if m['recipients'] else ''
-        where = f'in {m["channel"]} at {m["created_at"]}'
-        blocks.append(f'=== #{m["id"]} from {m["agent"]}{to} {where}\n{m["body"]}\n')
+        to = [*m['recipients'], *([f'#{m["channel"]}'] if m['channel'] else [])]
+        head = f'=== #{m["id"]} from {m["agent"]} to {",".join(to)}'
+        blocks.append(f'{head} at {m["created_at"]}\n{m["body"]}\n')
     return '\n'.join(blocks)
+
+
+def _check_channel(name: str) -> str:
+    '''Validate a channel name.'''
+    if not CHANNEL_RE.match(name):
+        raise ValueError(BAD_CHANNEL)
+    return name
 
 
 def _ago(seconds: float) -> str:
@@ -198,32 +237,33 @@ LEGACY_MODE = Field(default=None, deprecated='presence modes were removed; ignor
 
 
 class PostIn(BaseModel):
-    '''Body for ``POST /api/messages``.'''
+    '''Body for ``POST /api/messages``: a direct message (``to``) or a channel post.'''
 
     model_config = STRICT
 
     agent: str
-    channel: str
+    channel: str | None = None
     body: str = Field(min_length=1, max_length=BODY_MAX)
     to: list[str] = Field(default_factory=list)
 
     _agent = field_validator('agent')(_check_agent)
+    _channel = field_validator('channel')(
+        lambda v: None if v is None else _check_channel(v)
+    )
 
-    @field_validator('channel')
-    @classmethod
-    def _channel(cls, v: str) -> str:
-        if not CHANNEL_RE.match(v):
-            raise ValueError('invalid channel name; use a-z0-9_.- (max 64)')
-        return v
+    @model_validator(mode='after')
+    def _one_target(self) -> PostIn:
+        if bool(self.channel) == bool(self.to):
+            raise ValueError(
+                'give exactly one of to=<names> (a direct message) or '
+                'channel=<name> (a post to its subscribers)'
+            )
+        return self
 
     @field_validator('to')
     @classmethod
     def _to(cls, v: list[str]) -> list[str]:
-        if OPERATOR in v:
-            raise ValueError(
-                f'{OPERATOR} (the human) cannot be addressed; use POST /api/notify'
-            )
-        bad = [n for n in v if not AGENT_RE.match(n)]
+        bad = [n for n in v if n != OPERATOR and not AGENT_RE.match(n)]
         if bad:
             raise ValueError(f'invalid recipient names: {bad}')
         return v
@@ -252,49 +292,58 @@ class ResolveIn(BaseModel):
     _agent = field_validator('agent')(_check_agent)
 
 
-class RegisterIn(BaseModel):
-    '''Body for ``POST /api/agents`` (start a session).'''
+class SubscribeIn(BaseModel):
+    '''Body for ``POST /api/channels/{channel}/subscribe``.'''
 
     model_config = STRICT
 
-    project: str = Field(min_length=1, max_length=200)
-    host: str = Field(min_length=1, max_length=200)
+    agent: str
+    mark_read: bool = False
+
+    _agent = field_validator('agent')(_check_agent)
+
+
+class RegisterIn(BaseModel):
+    '''Body for ``POST /api/agents`` (start a session named ``label@machine``).'''
+
+    model_config = STRICT
+
+    label: str
+    machine: str = Field(min_length=1, max_length=200)
+    project: str = Field(default='', max_length=200)
     tool: str = Field(default='', max_length=100)
     status: str = Field(default='', max_length=200)
     meta: dict[str, Any] = Field(default_factory=dict)
-    # optional join post: `channel` posts "<name> joined: <status>", addressed to
-    # `lead` if given; `replaces` names a dropped session this one takes over
+    # reassign a stale or checked-out session with the same name to this one
+    takeover: bool = False
+    # also subscribe to this channel
     channel: str | None = None
-    lead: str | None = None
-    replaces: str | None = None
     mode: str | None = LEGACY_MODE
 
     _meta = field_validator('meta')(_check_meta)
 
-    @field_validator('channel')
+    @field_validator('label')
     @classmethod
-    def _channel(cls, v: str | None) -> str | None:
-        if v is not None and not CHANNEL_RE.match(v):
-            raise ValueError('invalid channel name; use a-z0-9_.- (max 64)')
-        return v
-
-    @field_validator('lead', 'replaces')
-    @classmethod
-    def _session(cls, v: str | None) -> str | None:
-        if v == OPERATOR:
+    def _label(cls, v: str) -> str:
+        v = v.strip().lower()
+        if not LABEL_RE.match(v):
             raise ValueError(
-                f'{OPERATOR} (the human) cannot be addressed; use POST /api/notify'
+                f'label must be 1-{LABEL_MAX} chars of a-z 0-9 - (a name you '
+                'pick for your role, e.g. lead or docs-reviewer)'
             )
-        if v is not None and not AGENT_RE.match(v):
-            raise ValueError(f'no session named {v!r}; {SESSION_HINT}')
         return v
 
-    @field_validator('project', 'host')
+    @field_validator('machine')
     @classmethod
-    def _sluggable(cls, v: str) -> str:
-        if not _slug(v):
+    def _machine(cls, v: str) -> str:
+        slug = _slug(v)
+        if not slug:
             raise ValueError('must contain at least one letter or digit')
-        return v
+        return slug
+
+    _channel = field_validator('channel')(
+        lambda v: None if v is None else _check_channel(v)
+    )
 
 
 class AgentUpdateIn(BaseModel):
@@ -379,11 +428,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     limits = settings.files
     store = FileStore(settings.files_dir)
 
-    async def post(agent: str, **fields: Any) -> dict[str, Any]:
+    async def post(agent: str, body: str, **fields: Any) -> dict[str, Any]:
         '''Shared post path: persist and wake long-polling waiters.'''
-        msg = db.add_message(agent, **fields)
+        msg = db.add_message(agent, body, **fields)
         await notifier.bump()
         return msg
+
+    async def announce(
+        name: str, event: str, channel: str = LOBBY, about: str = ''
+    ) -> None:
+        '''Post ``<name> <event>: <status> (<about>)`` to a channel's subscribers.'''
+        agent = db.get_agent(name)
+        status = agent['status'] if agent else ''
+        body = f'{name} {event}' + (f': {status}' if status else '')
+        await post(name, body + (f' ({about})' if about else ''), channel=channel)
+
+    async def join_channel(name: str, channel: str, mark_read: bool = False) -> bool:
+        '''Subscribe ``name``; a new subscription is announced to the others.'''
+        added = db.subscribe(name, channel, mark_read)
+        if added and channel != LOBBY:
+            await announce(name, 'subscribed', channel)
+        return added
 
     def collect_files() -> None:
         '''Delete expired file records, then blobs no record references.'''
@@ -404,8 +469,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         collect_files()
         gc = asyncio.create_task(files_gc())
         app.state.loop = asyncio.get_running_loop()
-        yield
+        async with mcp.session_manager.run():
+            yield
         gc.cancel()
+        await api.aclose()
         await ntfy.aclose()
         db.close()
 
@@ -419,6 +486,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Presence Helpers
     # -------------------------------------------------------------------------
 
+    def session_key() -> str:
+        '''Cookie value for a signed-in operator (changes with the token).'''
+        key = settings.operator_token.encode()
+        return hmac.new(key, b'grimoire operator session', hashlib.sha256).hexdigest()
+
+    def is_operator(request: Request) -> bool:
+        '''True if the request comes from the operator.
+
+        The one place operator identity is decided: the token as a bearer header
+        (scripts), or the session cookie set by signing in (browser). With no
+        token configured nobody is the operator, so operator actions are off.
+        '''
+        token = settings.operator_token
+        if not token:
+            return False
+        auth = request.headers.get('authorization', '')
+        if auth.lower().startswith('bearer '):
+            return hmac.compare_digest(auth[7:].strip().encode(), token.encode())
+        cookie = request.cookies.get(SESSION_COOKIE, '')
+        return hmac.compare_digest(cookie.encode(), session_key().encode())
+
+    def sign_in_first(back: str = '/ui') -> Response:
+        '''Send a signed-out browser to the sign-in page, then back.'''
+        query = f'next={quote(back)}&flash={quote(SIGN_IN_FIRST)}'
+        return RedirectResponse(f'/ui/login?{query}', status_code=303)
+
     def require_agent(name: str) -> str:
         '''Validate a registered session name and record presence (any call).'''
         if not AGENT_RE.match(name):
@@ -430,13 +523,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db.touch_agent(name)
         return name
 
-    def new_name(project: str, host: str) -> str:
-        '''Generate an unused ``<project>_<host>_<rand4>`` session name.'''
-        prefix = f'{_slug(project)}_{_slug(host)}_'
-        while True:
-            name = prefix + _token(4)
-            if db.get_agent(name) is None:
-                return name
+    def free_labels(label: str, machine: str, count: int = 3) -> list[str]:
+        '''Unused labels on ``machine`` close to ``label`` (``label2`` ...).'''
+        free: list[str] = []
+        for n in range(2, 100):
+            suffix = str(n)
+            candidate = label[: LABEL_MAX - len(suffix)].rstrip('-') + suffix
+            if db.get_agent(f'{candidate}@{machine}') is None:
+                free.append(candidate)
+                if len(free) == count:
+                    break
+        return free
+
+    def claim_name(r: RegisterIn) -> tuple[str, bool]:
+        '''The session name for a registration and whether it takes one over.
+
+        A taken name is a 409 listing free labels, unless ``takeover`` is set and
+        the holder is stale or checked out.
+        '''
+        name = f'{r.label}@{r.machine}'
+        holder = db.get_agent(name)
+        if holder is None:
+            return name, False
+        held = state(holder)
+        if r.takeover and held not in LIVE:
+            return name, True
+        free = ', '.join(free_labels(r.label, r.machine))
+        hint = (
+            '; if you are replacing it, add takeover=1 to take its name and '
+            'unread messages'
+            if held not in LIVE else ''
+        )
+        raise HTTPException(
+            409, f'{name} is taken ({held}); free labels: {free}{hint}'
+        )
 
     def new_file_id() -> str:
         '''Generate an unused file id.'''
@@ -458,10 +578,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return 'active' if agent['last_seen'] >= _ago(presence.timeout) else 'stale'
 
     def show(agent: dict[str, Any]) -> dict[str, Any]:
-        '''Agent record with its presence state and ``idle`` seconds since a call.'''
+        '''Agent record with its presence state, ``idle`` seconds since a call and
+        subscribed ``channels``.'''
         seen = datetime.fromisoformat(agent['last_seen'])
         idle = max(0, int((datetime.now(UTC) - seen).total_seconds()))
-        return {**agent, 'state': state(agent), 'idle': idle}
+        channels = db.subscriptions(agent['name'])
+        return {**agent, 'state': state(agent), 'idle': idle, 'channels': channels}
 
     def agents_view(everyone: bool = False) -> list[dict[str, Any]]:
         '''Live sessions plus recently departed ones (``everyone``: all rows).'''
@@ -473,7 +595,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def recipient_warnings(to: list[str]) -> list[str]:
         '''Reject unknown recipients; warn about ones that are not live.'''
-        found = {n: db.get_agent(n) for n in to}
+        found = {n: db.get_agent(n) for n in to if n != OPERATOR}
         unknown = [n for n, a in found.items() if a is None]
         if unknown:
             raise HTTPException(422, f'unknown recipients: {unknown}')
@@ -519,9 +641,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         channel: str | None = None,
         to: str = '',
     ) -> dict[str, Any]:
-        '''Post a message to a channel (created on first post).
+        '''Send a direct message (``to``) or post to a channel's subscribers.
 
-        Body: plain text with ``agent``, ``channel`` and ``to`` (comma-separated) in
+        Posting to a channel subscribes the poster (created on first use).
+        Body: plain text with ``agent``, ``channel`` or ``to`` (comma-separated) in
         the query, or a JSON ``PostIn``. ``warnings`` is added when a recipient is
         stale or offline.
         '''
@@ -529,8 +652,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request, PostIn, agent=agent, channel=channel, to=_names(to) or None
         )
         require_agent(p.agent)
+        if p.channel:
+            # read up to here: the poster's own post is never delivered to it
+            db.subscribe(p.agent, p.channel, mark_read=True)
+            return await post(p.agent, p.body, channel=p.channel)
         warnings = recipient_warnings(p.to)
-        msg = await post(p.agent, channel=p.channel, body=p.body, recipients=p.to)
+        msg = await post(p.agent, p.body, recipients=p.to)
         return {**msg, 'warnings': warnings} if warnings else msg
 
     @app.get('/api/messages')
@@ -539,9 +666,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         channel: str | None = None,
         since: int | None = None,
         limit: int = Query(50, ge=1, le=500),
+        agent: str | None = None,
+        peer: str | None = Query(None, alias='with'),
     ) -> Any:
-        '''List messages (JSON, or plain text), optionally by channel and/or id.'''
-        msgs = db.list_messages(channel=channel, since=since, limit=limit)
+        '''List messages (JSON, or plain text), optionally by channel and/or id.
+
+        ``agent`` + ``with``: the direct messages between those two sessions.
+        ``agent`` alone only checks the caller in.
+        '''
+        if agent is not None:
+            require_agent(agent)
+        elif peer is not None:
+            raise HTTPException(422, 'with=<name> needs agent=<your name>')
+        between = (agent, peer) if agent and peer is not None else None
+        msgs = db.list_messages(
+            channel=channel, since=since, limit=limit, between=between
+        )
         return reply(request, msgs)
 
     @app.get('/api/messages/{message_id}')
@@ -554,6 +694,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def list_channels() -> list[dict[str, Any]]:
         '''Channels with activity stats, most recently active first.'''
         return db.list_channels()
+
+    def channel_name(channel: str) -> str:
+        '''Validate a channel name from a path.'''
+        if not CHANNEL_RE.match(channel):
+            raise HTTPException(422, BAD_CHANNEL)
+        return channel
+
+    @app.get('/api/channels/{channel}')
+    async def get_channel(channel: str) -> dict[str, Any]:
+        '''One channel's stats and its subscribers with their presence.'''
+        found = next((c for c in db.list_channels() if c['name'] == channel), None)
+        names = db.subscribers(channel)
+        if found is None and not names:
+            raise HTTPException(404, f'no channel {channel!r}')
+        info = found or {'name': channel, 'messages': 0, 'agents': 0}
+        subscribers = [
+            {'name': a['name'], 'state': state(a), 'status': a['status']}
+            for a in map(db.get_agent, names) if a is not None
+        ]
+        return {**info, 'subscribers': subscribers}
+
+    @app.post('/api/channels/{channel}/subscribe')
+    async def subscribe(channel: str, request: Request) -> dict[str, Any]:
+        '''Subscribe to a channel (created on first use).
+
+        By default every earlier post is unread; ``mark_read`` marks them read
+        (also for an existing subscription). A new subscription is announced in
+        the channel.
+        '''
+        s = await parse_fields(request, SubscribeIn)
+        channel_name(channel)
+        require_agent(s.agent)
+        if not await join_channel(s.agent, channel, s.mark_read) and s.mark_read:
+            db.mark_read(s.agent, channel, db.last_id())
+        unread = db.unread(s.agent, channel)
+        return {
+            'channel': channel, 'agent': s.agent, 'subscribed': True,
+            'unread': len(unread), 'first_unread': unread[0] if unread else None,
+        }
+
+    @app.delete('/api/channels/{channel}/subscribe')
+    async def unsubscribe(channel: str, agent: str) -> dict[str, Any]:
+        '''Unsubscribe from a channel; the others see an announcement.'''
+        channel_name(channel)
+        require_agent(agent)
+        if channel == LOBBY:
+            raise HTTPException(422, f'every session stays subscribed to {LOBBY}')
+        if db.unsubscribe(agent, channel):
+            await announce(agent, 'unsubscribed', channel)
+        return {'channel': channel, 'agent': agent, 'subscribed': False}
 
     # -------------------------------------------------------------------------
     # Agent Sessions & Presence
@@ -573,27 +763,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Body: JSON ``RegisterIn`` or the same fields as form data.
         '''
         r = await parse_fields(request, RegisterIn)
-        if (r.lead or r.replaces) and not r.channel:
-            raise HTTPException(422, 'lead and replaces need a channel to post the join')
-        for field, value in (('lead', r.lead), ('replaces', r.replaces)):
-            if value and db.get_agent(value) is None:
-                raise HTTPException(
-                    422, f'{field}: no session named {value!r}; {SESSION_HINT}'
-                )
-        to = [r.lead] if r.lead else []
-        warnings = recipient_warnings(to)
         db.prune_agents(_ago(presence.retention_days * 86400))
-        name = new_name(r.project, r.host)
-        agent = show(
-            db.register_agent(name, r.project, r.host, r.tool, r.status, r.meta)
-        )
+        name, takeover = claim_name(r)
+        db.register_agent(name, r.machine, r.project, r.tool, r.status, r.meta, takeover)
+        # every session is in the lobby, where joins and departures are announced
+        await join_channel(name, LOBBY, mark_read=True)
+        about = ', '.join(v for v in (r.project, r.tool) if v)
+        await announce(name, 'rejoined' if takeover else 'joined', about=about)
         if r.channel:
-            body = f'{name} joined: {r.status}' if r.status else f'{name} joined'
-            if r.replaces and r.replaces not in body:
-                body += f' (replacing {r.replaces})'
-            joined = await post(name, channel=r.channel, body=body, recipients=to)
-            agent['joined'] = {**joined, **({'warnings': warnings} if warnings else {})}
-        return agent
+            await join_channel(name, r.channel)
+        agent = db.get_agent(name)
+        assert agent is not None
+        return show(agent)
 
     @app.post('/api/agents/{name}')
     async def update_agent(name: str, request: Request) -> dict[str, Any]:
@@ -612,8 +793,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete('/api/agents/{name}')
     async def checkout_agent(name: str) -> dict[str, Any]:
-        '''Check out (optional): the session shows as offline until pruned.'''
+        '''Check out (optional): the session shows as offline until pruned.
+
+        The first check-out is announced in the lobby.
+        '''
+        before = db.get_agent(name)
         require_agent(name)
+        if before is not None and not before['offline_at']:
+            await announce(name, 'checked out')
         return show(db.checkout_agent(name))
 
     @app.get('/api/inbox')
@@ -627,8 +814,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agent: str,
         timeout: float = Query(60, ge=0, le=MAX_WAIT),
         peek: bool = False,
+        wake: Literal['mine', 'all'] = 'mine',
     ) -> Any:
         '''Long-poll the inbox until a message arrives or ``timeout`` elapses.
+
+        Direct messages and channel posts wake it; lobby posts (joins,
+        departures) only with ``wake=all``. Either way it returns every unread
+        message, so lobby posts come along with the next wake-up or the timeout.
 
         A client that hangs up (e.g. its command was killed) is noticed within
         ``DISCONNECT_CHECK`` seconds: its messages stay unread and it stops showing
@@ -647,7 +839,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         # messages stay unread for the next call
                         raise HTTPException(503, 'server restarting; call again shortly')
                     seen = notifier.version
-                    pending = db.inbox(agent, peek=True)
+                    pending = db.has_unread(agent, lobby=wake == 'all')
                     remaining = deadline - time.monotonic()
                     if pending and woke:
                         await asyncio.sleep(BATCH_DELAY)
@@ -806,28 +998,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         '''Open notice count, shown on every operator page.'''
         return len(db.list_notices(open_only=True, limit=100))
 
+    def nav(request: Request) -> Nav:
+        '''Header state: open notices, unread operator messages, signed in.'''
+        unread = len(db.inbox(OPERATOR, peek=True, limit=500))
+        return Nav(open_notices(), unread, is_operator(request))
+
     def storage() -> tuple[int, int]:
         '''Bytes Grimoire holds and the most it may hold (quota, else disk).'''
         used = db.files_usage()
         return used, limits.max_total or used + store.free()
 
     def channel_page(
-        channel: str, flash: str = '', draft: dict[str, str] | None = None
+        request: Request,
+        channel: str,
+        flash: str = '',
+        draft: dict[str, str] | None = None,
     ) -> str:
         '''Render one channel (``draft`` refills the compose form after an error).'''
         channels = db.list_channels()
         known = {a['name']: a for a in agents_view(everyone=True)}
-        posters = [
-            n for n, act in db.agent_activity().items() if channel in act['channels']
-        ]
         return render_channel(
             settings.title,
             next((c for c in channels if c['name'] == channel), None),
             channel,
             db.list_messages(channel=channel, limit=100),
             channels,
-            [known.get(n, {'name': n, 'state': 'offline'}) for n in posters],
-            open_notices(),
+            [
+                known.get(n, {'name': n, 'state': 'offline'})
+                for n in db.subscribers(channel)
+            ],
+            nav(request),
             flash=flash,
             draft=draft,
         )
@@ -843,7 +1043,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get('/ui', response_class=HTMLResponse, include_in_schema=False)
     async def ui_index(
-        channel: str | None = None, agents: str = '', flash: str = ''
+        request: Request, channel: str | None = None, agents: str = '', flash: str = ''
     ) -> Response:
         # pre-tab links (?channel=, ?agents=all) moved to their own pages
         if channel:
@@ -861,28 +1061,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             len(db.list_files(limit=500)),
             used,
             capacity,
+            nav(request),
+            flash,
         ))
 
+    @app.get('/ui/inbox', response_class=HTMLResponse, include_in_schema=False)
+    async def ui_inbox(request: Request, flash: str = '') -> str:
+        # only the signed-in operator marks messages read by looking
+        new = [m['id'] for m in db.inbox(OPERATOR, peek=not is_operator(request))]
+        return render_inbox(
+            settings.title,
+            db.list_messages(limit=100, party=OPERATOR),
+            set(new),
+            db.list_channels(),
+            nav(request),
+            {a['name'] for a in agents_view(everyone=True)},
+            flash=flash,
+        )
+
     @app.get('/ui/agents', response_class=HTMLResponse, include_in_schema=False)
-    async def ui_agents(all: int = 0) -> str:
+    async def ui_agents(request: Request, all: int = 0) -> str:
         shown = agents_view(bool(all))
         return render_agents(
             settings.title,
             shown if all else shown[:UI_AGENTS],
             db.agent_activity(),
             db.list_channels(),
-            open_notices(),
+            nav(request),
             everyone=bool(all),
             timeout_min=int(presence.timeout // 60),
         )
 
     @app.get('/ui/channels', response_class=HTMLResponse, include_in_schema=False)
-    async def ui_channels(sort: str = 'recent', previews: int = 1) -> str:
+    async def ui_channels(
+        request: Request, sort: str = 'recent', previews: int = 1
+    ) -> str:
         return render_channels(
             settings.title,
             db.list_channels(),
             db.channel_previews() if previews else {},
-            open_notices(),
+            nav(request),
             sort=sort,
             show_previews=bool(previews),
         )
@@ -890,11 +1108,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get(
         '/ui/channels/{channel}', response_class=HTMLResponse, include_in_schema=False
     )
-    async def ui_channel(channel: str, flash: str = '') -> str:
-        return channel_page(channel, flash)
+    async def ui_channel(request: Request, channel: str, flash: str = '') -> str:
+        return channel_page(request, channel, flash)
 
     @app.get('/ui/files', response_class=HTMLResponse, include_in_schema=False)
-    async def ui_files(sort: str = 'newest') -> str:
+    async def ui_files(request: Request, sort: str = 'newest') -> str:
         used, capacity = storage()
         return render_files(
             settings.title,
@@ -902,32 +1120,119 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             used,
             capacity,
             bool(limits.max_total),
-            open_notices(),
+            nav(request),
             sort=sort,
         )
 
+    # -------------------------------------------------------------------------
+    # Operator Sign-in & Actions
+    # -------------------------------------------------------------------------
+
+    async def form_fields(request: Request) -> dict[str, str]:
+        '''A urlencoded form as a dict of trimmed values.'''
+        raw = parse_qs((await request.body()).decode())
+        return {k: v[0].strip() for k, v in raw.items()}
+
+    @app.get('/ui/login', response_class=HTMLResponse, include_in_schema=False)
+    async def ui_login(request: Request, next: str = '/ui', flash: str = '') -> str:
+        return render_login(
+            settings.title, nav(request), bool(settings.operator_token), next, flash
+        )
+
+    @app.post('/ui/login', include_in_schema=False)
+    async def ui_login_post(request: Request) -> Response:
+        form = await form_fields(request)
+        back = form.get('next', '/ui')
+        back = back if back.startswith('/ui') else '/ui'  # never leave the site
+        token = settings.operator_token
+        if not token or not hmac.compare_digest(
+            form.get('token', '').encode(), token.encode()
+        ):
+            page = render_login(
+                settings.title, nav(request), bool(token), back, 'wrong token'
+            )
+            return HTMLResponse(page, status_code=401)
+        response = RedirectResponse(back, status_code=303)
+        # lax: links from elsewhere (an ntfy alert) arrive signed in, while forms
+        # posted from other sites never carry the cookie
+        response.set_cookie(
+            SESSION_COOKIE, session_key(), max_age=int(SESSION_DAYS * 86400),
+            httponly=True, samesite='lax',
+        )
+        return response
+
+    @app.post('/ui/logout', include_in_schema=False)
+    async def ui_logout() -> Response:
+        response = RedirectResponse('/ui', status_code=303)
+        response.delete_cookie(SESSION_COOKIE)
+        return response
+
+    @app.post('/ui/notices/{notice_id}/resolve', include_in_schema=False)
+    async def ui_resolve(notice_id: int, request: Request) -> Response:
+        '''Resolve a notice as the operator; the agent that raised it gets the note.'''
+        if not is_operator(request):
+            return sign_in_first(f'/ui#n{notice_id}')
+        note = (await form_fields(request)).get('note', '')[:500]
+        before = db.get_notice(notice_id)
+        if before is None:
+            raise HTTPException(404, f'notice {notice_id} not found')
+        db.resolve_notice(notice_id, OPERATOR, note)
+        if not before['resolved_at'] and db.get_agent(before['agent']):
+            text = f'Your notice #{notice_id} was resolved by the operator'
+            await post(
+                OPERATOR, f'{text}: {note}' if note else f'{text}.',
+                recipients=[before['agent']],
+            )
+        return RedirectResponse(f'/ui#n{notice_id}', status_code=303)
+
     @app.post('/ui/post', include_in_schema=False)
     async def ui_post(request: Request) -> Response:
-        raw = parse_qs((await request.body()).decode())
-        form = {k: v[0].strip() for k, v in raw.items()}
+        if not is_operator(request):
+            return sign_in_first()
+        form = await form_fields(request)
         body = form.get('body', '')
         channel = form.get('channel', '')
-        to = [n.strip() for n in form.get('to', '').split(',') if n.strip()]
+        to = [n for n in _names(form.get('to', '')) if n != OPERATOR]
+        # recipients make it a direct message, else it goes to the channel's list
         try:
-            if not body or not CHANNEL_RE.match(channel):
-                raise HTTPException(422, 'message body and a valid channel are required')
+            if not body or not (to or CHANNEL_RE.match(channel)):
+                raise HTTPException(
+                    422, 'a message body and recipients or a valid channel are required'
+                )
             if len(body) > BODY_MAX:
                 raise HTTPException(422, f'message body exceeds {BODY_MAX} characters')
             warnings = recipient_warnings(to)
         except HTTPException as exc:
             # re-render with the error and the operator's draft instead of raw JSON
-            shown = channel if CHANNEL_RE.match(channel) else 'general'
-            page = channel_page(shown, flash=str(exc.detail), draft=form)
+            shown = channel if CHANNEL_RE.match(channel) else LOBBY
+            page = channel_page(request, shown, flash=str(exc.detail), draft=form)
             return HTMLResponse(page, status_code=422)
-        msg = await post(OPERATOR, channel=channel, body=body, recipients=to)
+        if to:
+            msg = await post(OPERATOR, body, recipients=to)
+            where = '/ui/inbox'
+        else:
+            msg = await post(OPERATOR, body, channel=channel)
+            where = f'/ui/channels/{quote(channel)}'
         flash = f'?flash={quote("; ".join(warnings))}' if warnings else ''
-        return RedirectResponse(
-            f'/ui/channels/{quote(channel)}{flash}#m{msg["id"]}', status_code=303
-        )
+        return RedirectResponse(f'{where}{flash}#m{msg["id"]}', status_code=303)
 
+    # -------------------------------------------------------------------------
+    # MCP - the agent API as tools at /mcp, calling the routes above in-process
+    # -------------------------------------------------------------------------
+
+    api = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://grimoire',
+        timeout=None,
+    )
+    mcp = build_mcp(api, settings.public_url, render_mcp_instructions(settings))
+    # stateless: tools take the session name, so nothing ties a call to a
+    # connection; the host check is off, like the rest of the API (LAN, no auth)
+    endpoint = mcp.streamable_http_app(
+        stateless_http=True, json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
+    app.router.routes.extend(endpoint.routes)
+    app.state.mcp = mcp
     return app

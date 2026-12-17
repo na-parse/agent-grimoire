@@ -48,6 +48,10 @@ def main() -> None:
         return
 
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
+    # each MCP tool call is an in-process API request: keep one log line per call
+    # (uvicorn's access log), not three
+    for noisy in ('httpx', 'mcp'):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     # open long-polls (up to 300 s) must not hold up a restart: they get a 503
     # at once (messages stay unread), and anything left is cut after 5 s
     app = create_app()

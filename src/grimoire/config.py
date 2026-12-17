@@ -18,6 +18,8 @@ from pathlib import Path
 
 PRIORITIES: tuple[str, ...] = ('min', 'low', 'default', 'high', 'urgent')
 OPERATOR: str = 'operator'
+# reserved channel every session is subscribed to; joins and departures go here
+LOBBY: str = 'lobby'
 BODY_MAX: int = 8000  # message body limit, API and operator form
 MB: int = 1024**2
 GB: int = 1024 * MB
@@ -25,8 +27,13 @@ GB: int = 1024 * MB
 LARGE_FILE: int = 50 * MB
 HUGE_FILE: int = 500 * MB
 CHANNEL_RE: re.Pattern[str] = re.compile(r'^(?!\d+$)[a-z0-9][a-z0-9_.-]{0,63}$')
-# Session names are server-generated: <project[:16]>_<host[:16]>_<rand4>
-AGENT_RE: re.Pattern[str] = re.compile(r'^[a-z0-9-]{1,16}_[a-z0-9-]{1,16}_[a-z0-9]{4}$')
+# Session names are <label>@<machine>: a label the agent picks, then its host slug
+LABEL_MAX: int = 24
+MACHINE_MAX: int = 32
+LABEL_RE: re.Pattern[str] = re.compile(rf'^[a-z0-9][a-z0-9-]{{0,{LABEL_MAX - 1}}}$')
+AGENT_RE: re.Pattern[str] = re.compile(
+    rf'^[a-z0-9][a-z0-9-]{{0,{LABEL_MAX - 1}}}@[a-z0-9][a-z0-9-]{{0,{MACHINE_MAX - 1}}}$'
+)
 
 
 def priority_rank(priority: str) -> int:
@@ -88,6 +95,8 @@ class Settings:
     db_path: Path = Path('data/grimoire.db')
     title: str = 'Grimoire'
     operator_prompt: str | None = None
+    # signs the operator in to /ui (and as a bearer token); empty = operator off
+    operator_token: str = ''
     ntfy: NtfyConfig = NtfyConfig()
     presence: PresenceConfig = PresenceConfig()
     files: FilesConfig = FilesConfig()
@@ -128,6 +137,7 @@ def load_settings() -> Settings:
         db_path=Path(env('GRIMOIRE_DB', 'data/grimoire.db')),
         title=env('GRIMOIRE_TITLE') or 'Grimoire',
         operator_prompt=_read_prompt(env('GRIMOIRE_OPERATOR_PROMPT', '')),
+        operator_token=env('GRIMOIRE_OPERATOR_TOKEN', '').strip(),
         ntfy=NtfyConfig(
             server=(env('GRIMOIRE_NTFY_SERVER') or 'https://ntfy.sh').rstrip('/'),
             topic=env('GRIMOIRE_NTFY_TOPIC', ''),
