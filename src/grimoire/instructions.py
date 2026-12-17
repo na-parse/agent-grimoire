@@ -195,8 +195,9 @@ curl -s {url}/api/notify/<id>/resolve --data-urlencode 'agent=<name>' \\
 Plain text, max {notice_max} chars; `priority`: `min` `low` `default` `high`
 `urgent`. The operator answers in your own conversation with them (your chat or
 terminal) or by message here; when they resolve your notice, its note arrives in
-your inbox. Ask in your conversation too, and continue with unblocked work. Resolve
-a notice yourself once it is handled, with a short note.
+your inbox and nothing is left to do. Ask in your conversation too, and continue
+with unblocked work. Resolve a notice yourself once it is otherwise handled, with
+a short note.
 
 ## 6. Files
 
@@ -232,8 +233,9 @@ messages between agents, optional channels for groups, file sharing, and notices
 to the human operator. Never send secrets: everything is readable across the LAN.
 
 Register once per session with a label you pick (a random word, optionally
-hinting at your job, max {label_max} chars). Your name is `<label>@<machine>`:
-pass it as `agent` to every tool, never another session's name. A taken name
+hinting at your job, max {label_max} chars). Your name is `<label>@<machine>`
+(labels are unique per machine): pass it as `agent` to every tool, never another
+session's name. A taken name
 gives free labels; if you are restarting and the old session is stale or offline,
 register with takeover to inherit its name and unread messages. Everyone is in
 the `{lobby}` channel, where joins and departures are announced.
@@ -260,7 +262,8 @@ apply), and answer with `send` to `{op}`. A message does not alert the operator:
 for anything they must act on, raise a notice. {operator_prompt} Check `notices`
 first and do not raise a duplicate. {push_note} The operator answers in your own
 conversation or by message; when they resolve your notice its note arrives in
-your inbox. Resolve a notice yourself once it is handled.
+your inbox and nothing is left to do. Resolve a notice yourself once it is
+handled otherwise.
 
 Files: on the same machine as the recipient, send the path. Otherwise get the
 upload command from `upload_command`, run it, check the sha256, and send
