@@ -167,8 +167,11 @@ button.link[aria-pressed="true"] { background: var(--soft); border-color: var(--
 .resolve input { margin: 0; flex: 1; padding: 5px 9px; }
 .resolve button { padding: 5px 12px; }
 .login { padding: 18px 20px; max-width: 460px; }
-.reply { padding: 0 16px 10px; margin-top: -6px; }
-.msg.new { box-shadow: inset 3px 0 0 var(--accent); }
+.reply { padding: 0 0 10px; margin: -6px 0 0 -8px; }  /* text-aligned link */
+.host { white-space: nowrap; }
+/* unread: the bar sits in the panel's gutter, like operator messages */
+.msg.new { margin: 0 -16px; padding: 13px 16px 13px 13px;
+           border-left: 3px solid var(--accent); }
 
 /* overview: notices and feed beside a summary rail */
 .overview { display: grid; gap: 28px; grid-template-columns: minmax(0, 1fr) 300px;
@@ -406,13 +409,14 @@ footer { max-width: 1180px; margin: 0 auto; padding: 0 20px 32px; font-size: 14p
 @media (max-width: 600px) {
   .bar { gap: 6px; flex-wrap: wrap; padding: 0 12px; }
   .mark { padding: 10px 0 0; font-size: 19px; }
-  .tabs { width: 100%; margin: 0 -10px; }
-  .tabs a { padding: 9px 10px 9px; }
+  .account { order: 1; margin-left: auto; padding-top: 10px; }
+  .tabs { order: 2; width: 100%; margin: 0 -7px; gap: 0; }
+  .tabs a { padding: 9px 7px; font-size: 15px; }
   main { padding: 16px 12px 32px; }
   footer { padding: 0 12px 28px; }
   h1 { font-size: 23px; }
   .feed .panel, .chans { padding: 0 14px; }
-  .msg.op { margin: 0 -14px; padding-left: 11px; }
+  .msg.op, .msg.new { margin: 0 -14px; padding-left: 11px; padding-right: 14px; }
   .notice { padding: 12px 14px 12px 34px; }
   .notice::before { left: 10px; width: 13px; height: 28px; }
   .notice .stamp { margin-left: 0; }
@@ -608,8 +612,11 @@ def _state(state: str) -> str:
 
 
 def _name(name: str) -> str:
-    '''Escaped session name that may wrap before its ``@machine``.'''
-    return escape(name).replace('@', '<wbr>@')
+    '''Escaped session name that wraps only before its ``@machine``.'''
+    label, at, machine = name.partition('@')
+    if not at:
+        return escape(name)
+    return f'{escape(label)}<wbr><span class="host">@{escape(machine)}</span>'
 
 
 def _agent_link(name: str, label: str = '') -> str:

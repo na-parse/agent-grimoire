@@ -990,7 +990,8 @@ def test_ui_pages(client: TestClient, ab: tuple[str, str]) -> None:
     assert '<pre>code &lt;b&gt;</pre>' in html and '<code>x</code>' in html
     assert '<pre>| a | b |\n| 1 | 2 |</pre>' in html
     assert '<title>(2) ' in html and 'class="count"' in html
-    shown = A.replace('@', '<wbr>@')  # names may wrap before the machine
+    label, machine = A.split('@')  # names wrap only before the machine
+    shown = f'{label}<wbr><span class="host">@{machine}</span>'
     assert f'ping <a href="/ui/agents#a-{A}" title="{A}">{shown}</a>' in html
     assert f'<code>{A}</code>' in html  # names in code stay as written
     assert html.index('Urgent notice') < html.index('Low notice')  # rail by priority
