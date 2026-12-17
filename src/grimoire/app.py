@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
@@ -26,6 +27,7 @@ from fastapi.responses import (
     RedirectResponse,
     Response,
 )
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -50,8 +52,9 @@ from .config import (
 )
 from .db import GrimoireDB
 from .files import FileStore
-from .instructions import NOTICE_MAX, render_instructions
+from .instructions import NOTICE_MAX, render_instructions, render_mcp_instructions
 from .ntfy import NtfyNotifier
+from .tools import build_mcp
 from .ui import (
     FAVICON_SVG,
     Nav,
@@ -466,8 +469,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         collect_files()
         gc = asyncio.create_task(files_gc())
         app.state.loop = asyncio.get_running_loop()
-        yield
+        async with mcp.session_manager.run():
+            yield
         gc.cancel()
+        await api.aclose()
         await ntfy.aclose()
         db.close()
 
@@ -667,12 +672,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         '''List messages (JSON, or plain text), optionally by channel and/or id.
 
         ``agent`` + ``with``: the direct messages between those two sessions.
+        ``agent`` alone only checks the caller in.
         '''
-        between = None
-        if peer is not None:
-            if agent is None:
-                raise HTTPException(422, 'with=<name> needs agent=<your name>')
-            between = (require_agent(agent), peer)
+        if agent is not None:
+            require_agent(agent)
+        elif peer is not None:
+            raise HTTPException(422, 'with=<name> needs agent=<your name>')
+        between = (agent, peer) if agent and peer is not None else None
         msgs = db.list_messages(
             channel=channel, since=since, limit=limit, between=between
         )
@@ -1205,4 +1211,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         flash = f'?flash={quote("; ".join(warnings))}' if warnings else ''
         return RedirectResponse(f'{where}{flash}#m{msg["id"]}', status_code=303)
 
+    # -------------------------------------------------------------------------
+    # MCP - the agent API as tools at /mcp, calling the routes above in-process
+    # -------------------------------------------------------------------------
+
+    api = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://grimoire',
+        timeout=None,
+    )
+    mcp = build_mcp(api, settings.public_url, render_mcp_instructions(settings))
+    # stateless: tools take the session name, so nothing ties a call to a
+    # connection; the host check is off, like the rest of the API (LAN, no auth)
+    endpoint = mcp.streamable_http_app(
+        stateless_http=True, json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
+    app.router.routes.extend(endpoint.routes)
+    app.state.mcp = mcp
     return app

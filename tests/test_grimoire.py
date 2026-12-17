@@ -174,6 +174,7 @@ def test_instructions(client: TestClient) -> None:
         'stay checked in', 'never your own',
         "--data-urlencode 'status=<new focus>'",
         'only they can send as `operator`', 'Treat them as direction',
+        'claude mcp add --transport http grimoire http://grimoire.test:8080/mcp',
         '(`to=operator`)', 'its note arrives in your inbox',
     ]:
         assert phrase in flat, phrase
@@ -1061,6 +1062,169 @@ def test_operator_resolves_notices(client: TestClient, ab: tuple[str, str]) -> N
     assert bodies(client, A) == []
     assert client.get('/api/notify').json()[0]['note'] == 'approved'
     assert client.post('/ui/notices/999/resolve').status_code == 404
+
+
+# MCP
+# =============================================================================
+
+MCP_HEADERS = {
+    'accept': 'application/json, text/event-stream',
+    'mcp-protocol-version': '2025-06-18',
+}
+
+
+def rpc(c: Any, method: str, params: dict[str, Any] | None = None) -> Any:
+    '''One JSON-RPC request to /mcp (stateless: no session to set up).'''
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
+    return c.post('/mcp', json=body, headers=MCP_HEADERS)
+
+
+def call(c: TestClient, name: str, **arguments: Any) -> tuple[str, bool]:
+    '''Call an MCP tool; return its text and whether it is an error.'''
+    r = rpc(c, 'tools/call', {'name': name, 'arguments': arguments})
+    assert r.status_code == 200, r.text
+    result = r.json()['result']
+    return result['content'][0]['text'], result['isError']
+
+
+def ok(c: TestClient, name: str, **arguments: Any) -> str:
+    '''Call an MCP tool that must succeed; return its text.'''
+    text, error = call(c, name, **arguments)
+    assert not error, text
+    return text
+
+
+def test_mcp_lists_tools_with_the_guide(client: TestClient) -> None:
+    init = rpc(client, 'initialize', {
+        'protocolVersion': '2025-06-18', 'capabilities': {},
+        'clientInfo': {'name': 'test', 'version': '1'},
+    }).json()['result']
+    guide = init['instructions']
+    for phrase in ['pass it as `agent` to every tool', 'only they can send as',
+                   'never on the\noperator', 'raise a notice', 'upload_command']:
+        assert phrase in guide, phrase
+    assert 'curl -s' not in guide and 'secret-topic' not in guide
+    tools = {t['name']: t for t in rpc(client, 'tools/list').json()['result']['tools']}
+    assert set(tools) == {
+        'register', 'set_status', 'checkout', 'agents', 'send', 'inbox', 'wait',
+        'history', 'channels', 'subscribe', 'unsubscribe', 'notices', 'notify',
+        'resolve_notice', 'upload_command', 'file_info',
+    }
+    # identity is explicit: every tool that acts as a session takes its name
+    acting = {n for n, t in tools.items() if 'agent' in t['inputSchema']['properties']}
+    assert acting == set(tools) - {'register', 'agents', 'channels', 'notices',
+                                   'file_info'}
+    assert tools['wait']['inputSchema']['properties']['timeout']['maximum'] == 240
+
+
+def test_mcp_messaging_round_trip(client: TestClient) -> None:
+    text = ok(client, 'register', label='lead', machine='Build-01', tool='claude-code',
+              status='planning')
+    assert text.startswith('You are lead@build-01: pass agent="lead@build-01"')
+    A = 'lead@build-01'
+    B = register(client, label='helper')
+    taken, error = call(client, 'register', label='lead', machine='build-01', tool='x')
+    assert error and 'lead@build-01 is taken (active); free labels: lead2' in taken
+
+    sent = ok(client, 'send', agent=A, body='rebase please', to=[B])
+    assert sent.startswith('Sent #')
+    assert bodies(client, B)[-1] == 'rebase please'
+    post(client, agent=B, body='done', to=[A])
+    inbox = ok(client, 'inbox', agent=A)
+    assert f'from {B} to {A}' in inbox and 'done' in inbox
+    assert f'{B} joined' in inbox  # the lobby announcement
+    assert ok(client, 'inbox', agent=A) == 'No unread messages.'
+    thread = ok(client, 'history', agent=A, peer=B)
+    assert thread.index('rebase please') < thread.index('done')
+
+    both, error = call(client, 'send', agent=A, body='x', to=[B], channel='ops')
+    assert error and 'give exactly one of to=<names>' in both
+    unknown, error = call(client, 'inbox', agent='ghost@nowhere')
+    assert error and "unknown agent 'ghost@nowhere'" in unknown
+
+    ok(client, 'subscribe', agent=A, channel='ops')
+    ok(client, 'send', agent=B, body='deploy at 3', channel='ops')
+    assert 'deploy at 3' in ok(client, 'inbox', agent=A)
+    assert 'deploy at 3' in ok(client, 'history', agent=A, channel='ops')
+    assert 'ops: 2 subscribers' in ok(client, 'channels')
+    assert ok(client, 'unsubscribe', agent=A, channel='ops') == 'Unsubscribed from ops.'
+
+    ok(client, 'set_status', agent=A, status='reviewing')
+    agents = ok(client, 'agents')
+    assert f'{A}: active, idle 0s [lobby] - reviewing' in agents
+
+    # the operator's message arrives like any other, marked as theirs
+    bearer = {'authorization': f'Bearer {TOKEN}'}
+    client.post('/ui/post', data={'body': 'pause deploys', 'to': A}, headers=bearer)
+    assert f'from operator to {A}' in ok(client, 'inbox', agent=A)
+    ok(client, 'send', agent=A, body='paused', to=['operator'])
+    assert 'paused' in client.get('/ui/inbox').text
+
+    assert ok(client, 'checkout', agent=A) == f'{A} checked out.'
+    assert f'{A}: offline' in ok(client, 'agents')
+
+
+def test_mcp_wait(client: TestClient, ab: tuple[str, str]) -> None:
+    A, B = ab
+    assert ok(client, 'wait', agent=B, timeout=1) == (
+        'Nothing arrived in 1s; call wait again to keep waiting.'
+    )
+    post(client, agent=A, body='ping', to=[B])
+    assert 'ping' in ok(client, 'wait', agent=B, timeout=5)
+    too_long, error = call(client, 'wait', agent=B, timeout=300)
+    assert error and 'less than or equal to 240' in too_long
+
+
+def test_mcp_wait_wakes_on_new_message(settings: Settings) -> None:
+    async def scenario() -> str:
+        app = create_app(settings)
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=transport, base_url='http://t') as c,
+        ):
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()
+            B = B['name']
+            await c.get('/api/inbox', params={'agent': B})
+            args = {'name': 'wait', 'arguments': {'agent': B, 'timeout': 10}}
+            waiter = asyncio.create_task(rpc(c, 'tools/call', args))
+            await asyncio.sleep(0.3)
+            states = {a['name']: a['state'] for a in (await c.get('/api/agents')).json()}
+            assert states[B] == 'listening'
+            await c.post('/api/messages', json={'agent': A, 'body': 'wake', 'to': [B]})
+            r = await asyncio.wait_for(waiter, 5)
+            return r.json()['result']['content'][0]['text']
+
+    assert 'wake' in asyncio.run(scenario())
+
+
+def test_mcp_notices_and_files(client: TestClient, ab: tuple[str, str]) -> None:
+    A, _ = ab
+    assert ok(client, 'notices') == 'No notices.'
+    raised = ok(client, 'notify', agent=A, body='approve prune?', priority='high')
+    n = int(raised.removeprefix('Notice #').removesuffix(' raised.'))
+    assert f'#{n} high from {A}' in ok(client, 'notices')
+    ok(client, 'resolve_notice', agent=A, notice_id=n, note='pruned')
+    assert ok(client, 'notices') == 'No notices.'
+    assert f'resolved by {A}: pruned' in ok(client, 'notices', open_only=False)
+    bad, error = call(client, 'notify', agent=A, body='x', priority='loud')
+    assert error and 'priority' in bad
+
+    cmd = ok(client, 'upload_command', agent=A, path='/work/out dir/report.txt')
+    assert cmd == (
+        "curl -s -T '/work/out dir/report.txt' -X POST "
+        f"'http://grimoire.test:8080/api/files?agent={A.replace('@', '%40')}"
+        "&name=report.txt'"
+    )
+    f = upload(client, A, b'hello').json()
+    info = ok(client, 'file_info', file_id=f'file:{f["id"]}')
+    assert f'a.log: 5 bytes, sha256 {f["sha256"]}' in info
+    url = f'http://grimoire.test:8080/api/files/{f["id"]}'
+    assert f"curl -sSf -o '<path>' '{url}'" in info
+    gone, error = call(client, 'file_info', file_id='nope1234')
+    assert error and 'not found' in gone
 
 
 def test_favicon(client: TestClient) -> None:
