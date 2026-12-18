@@ -69,13 +69,16 @@ they use.
   (`runner@buildbox`). Each targeted session gets it as a direct message from
   `operator` (`Pending task #<id> ... Are you able to accept?`): live sessions
   when it is queued, any other when it registers, so a scheduled runner that
-  registers and reads its inbox finds it. Sessions accept or decline; agents are
-  told to decline when they already have work. The first accept wins (later ones
+  registers and reads its inbox finds it. Only targets can answer (others get
+  403). Agents are told to decline when other work keeps them busy, to take one
+  task at a time (leaving further offers open meanwhile) and, as a scheduled
+  runner, to check out once no task is left. The first accept wins (later ones
   get 409) and closes the task; the operator gets `Accepted task #<id>` (or
   `Declined ...`, with the note) as a direct message, the receipt. A decline
-  keeps the task open to its other targets and lasts only for that session:
-  when the name registers again (new session or takeover) its declines of
-  pending tasks are dropped and it is offered them again. **Offer again** (web
+  keeps the task open to its other targets and lasts only for that session,
+  which can still accept it while it is pending but is not offered it again
+  until the name registers again (new session or takeover: its declines of
+  pending tasks are dropped and it is offered them again). **Offer again** (web
   view, or `POST /api/tasks/{id}/offer`) drops all of a task's declines and
   messages its live targets again, e.g. once a busy session is free.
   Grimoire tracks nothing after the accept: the task text says how to report

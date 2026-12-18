@@ -1560,6 +1560,12 @@ def test_accept_decline_and_cancel(client: TestClient) -> None:
     listed = client.get('/api/tasks', params={'status': 'cancelled'}).json()
     assert [t['id'] for t in listed] == [other['id']]
 
+    # a decline is not final: the session can still accept while it is pending
+    later = queue(client, 'runner').json()
+    client.post(f'/api/tasks/{later["id"]}/decline', params={'agent': A})
+    r = client.post(f'/api/tasks/{later["id"]}/accept', params={'agent': A})
+    assert r.status_code == 200 and r.json()['closed_by'] == A
+
 
 def test_tasks_page(client: TestClient) -> None:
     A = register(client, label='runner')
