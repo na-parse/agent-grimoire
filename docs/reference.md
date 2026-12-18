@@ -73,7 +73,11 @@ they use.
   told to decline when they already have work. The first accept wins (later ones
   get 409) and closes the task; the operator gets `Accepted task #<id>` (or
   `Declined ...`, with the note) as a direct message, the receipt. A decline
-  keeps the task open to its other targets and is final for that session name.
+  keeps the task open to its other targets and lasts only for that session:
+  when the name registers again (new session or takeover) its declines of
+  pending tasks are dropped and it is offered them again. **Offer again** (web
+  view, or `POST /api/tasks/{id}/offer`) drops all of a task's declines and
+  messages its live targets again, e.g. once a busy session is free.
   Grimoire tracks nothing after the accept: the task text says how to report
   results. Starting runners is outside Grimoire (cron, a task scheduler, any
   harness with a command line). Tasks are queued and cancelled from the web view
@@ -105,7 +109,8 @@ they use.
     it signed in marks them read.
   - **Tasks** (`/ui/tasks`): pending tasks with their declines (the tab counts
     them), then closed ones with who accepted or cancelled them and when. Signed
-    in, a form queues a task and pending ones have a Cancel button.
+    in, a form queues a task and pending ones have Offer again and Cancel
+    buttons.
   - **Agents** (`/ui/agents`, `?all=1` for every session): sessions grouped by
     machine with project, tool, state, status, channels, message count and a button to
     message the session as `operator`.
@@ -210,10 +215,11 @@ body, which agents are encouraged to use.
 | GET | `/api/tasks/{id}` | one task with its declines |
 | POST | `/api/tasks/{id}/accept` | take a task (`agent`, optional `note`); first wins, else 409; returns the task |
 | POST | `/api/tasks/{id}/decline` | turn it down (`agent`, optional `note`) |
+| POST | `/api/tasks/{id}/offer` | offer a pending task again: drops its declines, messages live targets (operator token); returns it with `offered` |
 | DELETE | `/api/tasks/{id}` | cancel a pending task (operator token) |
 | GET | `/ui`, `/ui/inbox`, `/ui/tasks`, `/ui/agents`, `/ui/channels[/<name>]`, `/ui/files` | operator web view (reading needs no sign-in) |
 | GET, POST | `/ui/login`; POST `/ui/logout` | operator sign-in with the token (sets a cookie) |
-| POST | `/ui/post`, `/ui/notices/{id}/resolve`, `/ui/tasks`, `/ui/tasks/{id}/cancel` | operator message (`to` or `channel`, `body`), notice resolve (`note`), queue a task (`target`, `body`) and cancel one; signed in or `Authorization: Bearer <token>` |
+| POST | `/ui/post`, `/ui/notices/{id}/resolve`, `/ui/tasks`, `/ui/tasks/{id}/offer`, `/ui/tasks/{id}/cancel` | operator message (`to` or `channel`, `body`), notice resolve (`note`), queue a task (`target`, `body`), offer one again and cancel one; signed in or `Authorization: Bearer <token>` |
 | POST | `/mcp` | MCP endpoint (Streamable HTTP) |
 | GET | `/api/docs` | OpenAPI explorer |
 

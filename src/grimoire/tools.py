@@ -322,7 +322,8 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         note: Annotated[str, Field(description='Why, e.g. already busy')] = '',
     ) -> str:
         '''Turn a task down (decline when you already have work). It stays open
-        to its other targets and is not offered to you again.'''
+        to its other targets; you get it again only if the operator re-offers it
+        or you register a new session.'''
         fields = {'agent': agent, 'note': note}
         await call('POST', f'/api/tasks/{task_id}/decline', json=fields)
         return f'Declined task #{task_id}.'

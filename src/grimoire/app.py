@@ -520,10 +520,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         await post(OPERATOR, text + task['body'], recipients=names)
 
-    async def queue_task(t: TaskIn) -> dict[str, Any]:
-        '''Queue a task and offer it to the live sessions it targets now; others
-        get the offer when they register.'''
-        task = db.add_task(t.body, *_split_target(t.target))
+    async def offer_live(task: dict[str, Any]) -> dict[str, Any]:
+        '''Offer a task to the live sessions it targets; others get the offer
+        when they register.'''
         names = [
             a['name'] for a in db.list_agents()
             if _targets(task, a['name']) and state(a) in LIVE
@@ -531,12 +530,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await offer(task, names)
         return {**task, 'offered': names}
 
+    async def queue_task(t: TaskIn) -> dict[str, Any]:
+        '''Queue a task and offer it to the live sessions it targets.'''
+        return await offer_live(db.add_task(t.body, *_split_target(t.target)))
+
     async def cancel_task(task_id: int) -> dict[str, Any]:
         '''Cancel a pending task as the operator (409 if already closed).'''
         find_task(task_id)  # 404 before 409
         if not db.close_task(task_id, 'cancelled', OPERATOR):
             raise HTTPException(409, closed(find_task(task_id)))
         return find_task(task_id)
+
+    async def reoffer_task(task_id: int) -> dict[str, Any]:
+        '''Forget a pending task's declines and offer it to its live targets
+        again (409 if already closed).'''
+        if find_task(task_id)['status'] != 'pending':
+            raise HTTPException(409, closed(find_task(task_id)))
+        db.clear_declines(task_id=task_id)
+        return await offer_live(find_task(task_id))
 
     def collect_files() -> None:
         '''Delete expired file records, then blobs no record references.'''
@@ -885,6 +896,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await announce(name, 'rejoined' if takeover else 'joined', about=about)
         if r.channel:
             await join_channel(name, r.channel)
+        # a new session gets a new chance at tasks it declined before
+        db.clear_declines(agent=name)
         for task in db.open_tasks(name):
             await offer(task, [name])
         agent = db.get_agent(name)
@@ -1154,8 +1167,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post('/api/tasks/{task_id}/decline')
     async def decline_task(task_id: int, request: Request) -> dict[str, Any]:
-        '''Turn a task down (e.g. already busy); it stays open to the others and
-        is not offered to you again. The operator gets a direct message.'''
+        '''Turn a task down (e.g. already busy); it stays open to the others. It
+        is offered to you again only when you register anew or the operator
+        offers it again. The operator gets a direct message.'''
         d = await parse_fields(request, TaskAnswerIn)
         require_agent(d.agent)
         answerable(task_id, d.agent)
@@ -1170,6 +1184,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not is_operator(request):
             raise HTTPException(403, OPERATOR_ONLY)
         return await cancel_task(task_id)
+
+    @app.post('/api/tasks/{task_id}/offer')
+    async def offer_task(task_id: int, request: Request) -> dict[str, Any]:
+        '''Offer a pending task again (operator token only): its declines are
+        forgotten and its live targets get the offer; ``offered`` lists them.'''
+        if not is_operator(request):
+            raise HTTPException(403, OPERATOR_ONLY)
+        return await reoffer_task(task_id)
 
     # -------------------------------------------------------------------------
     # Operator UI
@@ -1403,16 +1425,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"/ui/tasks?flash={flash}#t{task['id']}", status_code=303
         )
 
-    @app.post('/ui/tasks/{task_id}/cancel', include_in_schema=False)
-    async def ui_task_cancel(task_id: int, request: Request) -> Response:
+    @app.post('/ui/tasks/{task_id}/{action}', include_in_schema=False)
+    async def ui_task_action(
+        task_id: int, action: Literal['cancel', 'offer'], request: Request
+    ) -> Response:
         if not is_operator(request):
             return sign_in_first(f'/ui/tasks#t{task_id}')
+        flash = ''
         try:
-            await cancel_task(task_id)
+            if action == 'cancel':
+                await cancel_task(task_id)
+            else:
+                who = ', '.join((await reoffer_task(task_id))['offered'])
+                flash = f'Task {task_id} offered again to {who or "no live session"}'
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
-        return RedirectResponse(f'/ui/tasks#t{task_id}', status_code=303)
+        query = f'?flash={quote(flash)}' if flash else ''
+        return RedirectResponse(f'/ui/tasks{query}#t{task_id}', status_code=303)
 
     @app.post('/ui/post', include_in_schema=False)
     async def ui_post(request: Request) -> Response:

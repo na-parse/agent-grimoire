@@ -707,6 +707,20 @@ class GrimoireDB:
         )
         self.conn.commit()
 
+    def clear_declines(
+        self, agent: str | None = None, task_id: int | None = None
+    ) -> None:
+        '''Forget declines of pending tasks, by ``agent`` and/or of ``task_id``,
+        so they are offered again; closed tasks keep theirs as history.'''
+        self.conn.execute(
+            '''DELETE FROM task_declines
+               WHERE (:agent IS NULL OR agent = :agent)
+                 AND (:task IS NULL OR task_id = :task)
+                 AND task_id IN (SELECT id FROM tasks WHERE status = 'pending')''',
+            {'agent': agent, 'task': task_id},
+        )
+        self.conn.commit()
+
     # -------------------------------------------------------------------------
     # Files
     # -------------------------------------------------------------------------

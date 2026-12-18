@@ -807,8 +807,11 @@ def _task(t: dict[str, Any], names: Collection[str], operator: bool) -> str:
     foot = f'<ul class="declines">{declines}</ul>' if declines else ''
     if t['status'] == 'pending' and operator:
         foot += (
-            f'<form class="resolve" method="post" action="/ui/tasks/{t["id"]}/cancel">'
-            '<button class="quiet">Cancel task</button></form>'
+            '<div class="resolve">'
+            f'<form method="post" action="/ui/tasks/{t["id"]}/offer"><button '
+            'class="quiet">Offer again</button></form>'
+            f'<form method="post" action="/ui/tasks/{t["id"]}/cancel"><button '
+            'class="quiet">Cancel task</button></form></div>'
         )
     elif t['status'] != 'pending':
         by = t['closed_by']

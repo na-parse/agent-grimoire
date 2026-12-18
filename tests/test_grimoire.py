@@ -1597,3 +1597,45 @@ def test_mcp_tasks(client: TestClient) -> None:
     assert ok(client, 'accept_task', agent=B, task_id=t['id']).endswith('Task:\naudit')
     taken, error = call(client, 'accept_task', agent=A, task_id=t['id'])
     assert error and 'already accepted' in taken
+
+
+def test_declines_reset_on_register_and_reoffer(client: TestClient) -> None:
+    A = register(client, label='worker')
+    B = register(client, label='worker', machine='db01')
+    task = queue(client, 'worker').json()
+    url = f'/api/tasks/{task["id"]}'
+    for name in (A, B):
+        client.post(f'{url}/decline', params={'agent': name}, data={'note': 'busy'})
+        bodies(client, name)
+    assert client.get('/api/tasks', params={'agent': A}).json() == []
+
+    # a new session under the same name gets a new chance
+    backdate(client, A, 3600)
+    r = client.post('/api/agents', json={'label': 'worker', 'machine': 'buildbox',
+                                         'takeover': True})
+    assert r.status_code == 201
+    assert [t['id'] for t in client.get('/api/tasks', params={'agent': A}).json()] \
+        == [task['id']]
+    assert any(b.startswith(f'Pending task #{task["id"]}') for b in bodies(client, A))
+    assert [d['agent'] for d in client.get(url).json()['declines']] == [B]
+
+    # the operator offers it again: every decline goes, live targets are messaged
+    assert client.post(f'{url}/offer').status_code == 403
+    again = client.post(f'{url}/offer', headers=BEARER).json()
+    assert sorted(again['offered']) == sorted([A, B]) and again['declines'] == []
+    assert any(b.startswith(f'Pending task #{task["id"]}') for b in bodies(client, B))
+
+    sign_in(client)
+    page = client.get('/ui/tasks').text
+    assert 'Offer again' in page
+    r = client.post(f'/ui/tasks/{task["id"]}/offer')
+    assert f'Task {task["id"]} offered again to' in r.text
+    client.post(f'{url}/decline', params={'agent': A})
+    client.post(f'{url}/accept', params={'agent': B})
+    assert client.post(f'{url}/offer', headers=BEARER).status_code == 409
+    # closed tasks keep their declines as history, even when the name returns
+    backdate(client, A, 3600)
+    client.post('/api/agents', json={'label': 'worker', 'machine': 'buildbox',
+                                     'takeover': True})
+    assert [d['agent'] for d in client.get(url).json()['declines']] == [A]
+    assert client.post('/ui/tasks/1/bogus').status_code == 422
