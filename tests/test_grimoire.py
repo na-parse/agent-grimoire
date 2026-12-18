@@ -1154,7 +1154,8 @@ def test_mcp_lists_tools_with_the_guide(client: TestClient) -> None:
     assert set(tools) == {
         'register', 'set_status', 'checkout', 'agents', 'send', 'inbox', 'wait',
         'history', 'channels', 'subscribe', 'unsubscribe', 'notices', 'notify',
-        'resolve_notice', 'upload_command', 'file_info',
+        'resolve_notice', 'upload_command', 'file_info', 'tasks', 'accept_task',
+        'decline_task',
     }
     # identity is explicit: every tool that acts as a session takes its name
     acting = {n for n, t in tools.items() if 'agent' in t['inputSchema']['properties']}
@@ -1466,3 +1467,133 @@ def test_startup_clears_abandoned_uploads(settings: Settings) -> None:
     with TestClient(create_app(settings)) as c:
         assert not c.app.state.db.file_exists('crashed1')
         assert not list((settings.files_dir / 'tmp').iterdir())
+
+
+# =============================================================================
+# Tasks
+# =============================================================================
+
+BEARER = {'authorization': f'Bearer {TOKEN}'}
+
+
+def queue(c: TestClient, target: str, body: str = 'run the nightly audit') -> Any:
+    '''Queue a task as the operator; return the response.'''
+    return c.post('/api/tasks', params={'target': target}, content=body,
+                  headers=BEARER)
+
+
+def test_tasks_are_offered_to_their_targets(client: TestClient) -> None:
+    runner = register(client, label='runner')
+    other = register(client, label='runner', machine='db01')
+    lead = register(client, label='lead')
+    for name in (runner, other, lead):
+        client.get('/api/inbox', params={'agent': name})
+
+    assert client.post('/api/tasks', params={'target': 'runner'},
+                       content='x').status_code == 403  # operator only
+    for bad in ('', '@', 'Runner!', 'a@b@c', '@' + 'm' * 40):
+        assert queue(client, bad).status_code == 422, bad
+
+    by_label = queue(client, 'runner').json()
+    assert by_label['target'] == 'runner' and by_label['status'] == 'pending'
+    assert sorted(by_label['offered']) == sorted([runner, other])
+    by_machine = queue(client, '@buildbox').json()
+    assert sorted(by_machine['offered']) == sorted([runner, lead])
+    one = queue(client, f'{other}', 'only you').json()
+    assert one['offered'] == [other] and one['label'] == 'runner'
+
+    offer = bodies(client, runner)[0]
+    assert offer.startswith(f'Pending task #{by_label["id"]} from the operator '
+                            'for runner. Are you able to accept?')
+    assert offer.endswith('run the nightly audit') and 'agent=<your name>' in offer
+    assert len(bodies(client, lead)) == 1
+    # the open list is the source of truth, in queue order
+    open_ = client.get('/api/tasks', params={'agent': other}).json()
+    assert [t['id'] for t in open_] == [by_label['id'], one['id']]
+
+    # a session that registers later is offered what is still open to it
+    late = register(client, label='runner', machine='mac')
+    offers = [b for b in bodies(client, late) if b.startswith('Pending task')]
+    assert [b.split('\n')[0] for b in offers] == [
+        f'Pending task #{by_label["id"]} from the operator for runner. '
+        'Are you able to accept?'
+    ]
+    assert f'accept?agent={late}' in offers[0]  # one recipient: its own name
+
+
+def test_accept_decline_and_cancel(client: TestClient) -> None:
+    A = register(client, label='runner')
+    B = register(client, label='runner', machine='db01')
+    C = register(client, label='lead')
+    task = queue(client, 'runner').json()
+    url = f'/api/tasks/{task["id"]}'
+
+    r = client.post(f'{url}/accept', params={'agent': C})
+    assert r.status_code == 403 and 'is for runner, not' in r.json()['detail']
+    r = client.post(f'{url}/decline', params={'agent': A},
+                    data={'note': 'busy with a release'})
+    assert r.status_code == 200
+    assert r.json()['declines'][0]['note'] == 'busy with a release'
+    assert client.get('/api/tasks', params={'agent': A}).json() == []
+    assert len(client.get('/api/tasks', params={'agent': B}).json()) == 1
+
+    done = client.post(f'{url}/accept', json={'agent': B}).json()
+    assert done['status'] == 'accepted' and done['closed_by'] == B
+    assert done['body'] == 'run the nightly audit' and done['closed_at']
+    r = client.post(f'{url}/accept', params={'agent': A})
+    assert r.status_code == 409 and f'already accepted by {B}' in r.json()['detail']
+    assert client.get('/api/tasks', params={'agent': B}).json() == []
+    # the operator's receipts
+    thread = client.get('/api/messages', params={'agent': B, 'with': 'operator'})
+    assert thread.json()[-1]['body'] == f'Accepted task #{task["id"]}.'
+    inbox = client.get('/ui/inbox').text
+    assert 'Declined task' in inbox and 'busy with a release' in inbox
+
+    other = queue(client, '@db01').json()
+    assert client.delete(f'/api/tasks/{other["id"]}').status_code == 403
+    gone = client.delete(f'/api/tasks/{other["id"]}', headers=BEARER).json()
+    assert gone['status'] == 'cancelled' and gone['closed_by'] == 'operator'
+    r = client.post(f'/api/tasks/{other["id"]}/accept', params={'agent': B})
+    assert r.status_code == 409 and 'cancelled by operator' in r.json()['detail']
+    assert client.delete(f'/api/tasks/{other["id"]}', headers=BEARER).status_code == 409
+    assert client.get('/api/tasks/999').status_code == 404
+    listed = client.get('/api/tasks', params={'status': 'cancelled'}).json()
+    assert [t['id'] for t in listed] == [other['id']]
+
+
+def test_tasks_page(client: TestClient) -> None:
+    A = register(client, label='runner')
+    page = client.get('/ui/tasks').text
+    assert 'No pending tasks.' in page and 'to queue tasks' in page
+    guide = client.get('/').text
+    assert '## 7. Tasks from the operator' in guide and '/accept?agent=' in guide
+    r = client.post('/ui/tasks', data={'target': 'runner', 'body': 'x'},
+                    follow_redirects=False)
+    assert r.headers['location'].startswith('/ui/login?')
+
+    sign_in(client)
+    r = client.post('/ui/tasks', data={'target': 'Bad Target', 'body': 'keep me'})
+    assert r.status_code == 422 and 'target must be' in r.text and 'keep me' in r.text
+    r = client.post('/ui/tasks', data={'target': 'runner', 'body': 'audit <b>'})
+    assert 'offered to ' + A in r.text and 'audit &lt;b&gt;' in r.text
+    assert 'pending tasks)' in r.text and 'Cancel task' in r.text
+    task = client.get('/api/tasks').json()[0]
+    r = client.post(f'/ui/tasks/{task["id"]}/cancel', follow_redirects=False)
+    assert r.headers['location'] == f'/ui/tasks#t{task["id"]}'
+    page = client.get('/ui/tasks').text
+    assert '1 closed' in page and 'Cancelled by the operator' in page
+    assert 'pending tasks)' not in page
+
+
+def test_mcp_tasks(client: TestClient) -> None:
+    A = register(client, label='runner')
+    B = register(client, label='runner', machine='db01')
+    assert ok(client, 'tasks', agent=A) == 'No pending tasks for you.'
+    t = queue(client, 'runner', 'audit').json()
+    assert ok(client, 'tasks', agent=A).startswith(f'#{t["id"]} for runner at ')
+    assert ok(client, 'decline_task', agent=A, task_id=t['id'], note='busy') == (
+        f'Declined task #{t["id"]}.'
+    )
+    assert ok(client, 'accept_task', agent=B, task_id=t['id']).endswith('Task:\naudit')
+    taken, error = call(client, 'accept_task', agent=A, task_id=t['id'])
+    assert error and 'already accepted' in taken

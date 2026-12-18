@@ -292,6 +292,42 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         return f'Notice #{notice_id} resolved.'
 
     # -------------------------------------------------------------------------
+    # Tasks - the operator queues them; sessions they target accept or decline
+    # -------------------------------------------------------------------------
+
+    @add
+    async def tasks(agent: Agent) -> str:
+        '''Pending tasks from the operator open to you (you are a target and have
+        not declined). Each also arrives as a direct message.'''
+        found = await call('GET', '/api/tasks', params={'agent': agent})
+        return '\n\n'.join(
+            f'#{t["id"]} for {t["target"]} at {t["created_at"]}\n{t["body"]}'
+            for t in found
+        ) or 'No pending tasks for you.'
+
+    @add
+    async def accept_task(
+        agent: Agent, task_id: int,
+        note: Annotated[str, Field(description='Optional note for the operator')] = '',
+    ) -> str:
+        '''Take a task: only when you are free to start it now. The first accept
+        wins; then do the work and report results as the task says.'''
+        fields = {'agent': agent, 'note': note}
+        t = await call('POST', f'/api/tasks/{task_id}/accept', json=fields)
+        return f'You accepted task #{task_id} at {t["closed_at"]}. Task:\n{t["body"]}'
+
+    @add
+    async def decline_task(
+        agent: Agent, task_id: int,
+        note: Annotated[str, Field(description='Why, e.g. already busy')] = '',
+    ) -> str:
+        '''Turn a task down (decline when you already have work). It stays open
+        to its other targets and is not offered to you again.'''
+        fields = {'agent': agent, 'note': note}
+        await call('POST', f'/api/tasks/{task_id}/decline', json=fields)
+        return f'Declined task #{task_id}.'
+
+    # -------------------------------------------------------------------------
     # Files - the content never passes through the tools: they give commands
     # -------------------------------------------------------------------------
 

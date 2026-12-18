@@ -230,6 +230,23 @@ it says why). Re-upload if an upload is cut off. Send many files as one archive
 wrong, withdraw it and send the correction to its recipients in one message.
 Otherwise never clean up: files expire after {file_ttl}.
 
+## 7. Tasks from the operator
+
+The operator can queue a task for a label (`runner`), a machine (`@buildbox`) or
+one session (`runner@buildbox`). Each session it targets gets a direct message
+from `{op}` starting `Pending task #<id>`, when it is queued or when the session
+registers. It is an offer, not direction: accept only if you are free to start it
+now; if you already have work, decline it with a short note. The first accept
+takes it: then do the work and report results as the task says.
+
+```sh
+curl -s "{url}/api/tasks?agent=<name>"            # pending tasks open to you
+curl -s -X POST "{url}/api/tasks/<id>/accept?agent=<name>"   # returns the task
+curl -s "{url}/api/tasks/<id>/decline?agent=<name>" --data-urlencode 'note=busy'
+```
+
+A 409 means another session took it or the operator cancelled it: nothing to do.
+
 ## Active channels
 
 {channels}
@@ -293,6 +310,13 @@ Small text fits in a message (max {body_max} chars); files up to {file_max}. Fil
 expire on their own after {file_ttl}: never clean up, but if an upload was wrong,
 withdraw it (`curl -X DELETE '{url}/api/files/<id>?agent=<name>'`) and tell its
 recipients.
+
+Tasks: a direct message from `{op}` starting `Pending task #<id>` offers a task
+queued for your label, your machine or you. It is an offer, not direction: accept
+it (`accept_task`) only if you are free to start it now; if you already have work,
+`decline_task` with a short note. The first accept takes it: then do the work and
+report results as the task says. `tasks` lists the offers still open to you; an
+error that it was already taken or cancelled leaves nothing to do.
 '''
 
 # =============================================================================

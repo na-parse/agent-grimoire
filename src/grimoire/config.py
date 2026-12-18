@@ -21,6 +21,8 @@ OPERATOR: str = 'operator'
 # reserved channel every session is subscribed to; joins and departures go here
 LOBBY: str = 'lobby'
 BODY_MAX: int = 8000  # message body limit, API and operator form
+# task text limit: its offer message adds instructions around it within BODY_MAX
+TASK_MAX: int = BODY_MAX - 1000
 MB: int = 1024**2
 GB: int = 1024 * MB
 # Files over these sizes (bytes) get the short retention tiers
@@ -31,6 +33,9 @@ CHANNEL_RE: re.Pattern[str] = re.compile(r'^(?!\d+$)[a-z0-9][a-z0-9_.-]{0,63}$')
 LABEL_MAX: int = 24
 MACHINE_MAX: int = 32
 LABEL_RE: re.Pattern[str] = re.compile(rf'^[a-z0-9][a-z0-9-]{{0,{LABEL_MAX - 1}}}$')
+MACHINE_RE: re.Pattern[str] = re.compile(
+    rf'^[a-z0-9][a-z0-9-]{{0,{MACHINE_MAX - 1}}}$'
+)
 AGENT_RE: re.Pattern[str] = re.compile(
     rf'^[a-z0-9][a-z0-9-]{{0,{LABEL_MAX - 1}}}@[a-z0-9][a-z0-9-]{{0,{MACHINE_MAX - 1}}}$'
 )
