@@ -511,9 +511,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         text = (
             f"Pending task #{task['id']} from the operator for "
             f'{task['target']}. Are you able to accept?\n'
-            'Accept only if you are free to start it now. Busy with work that '
-            'is not a task: decline. Busy with another task: leave this '
-            'unanswered and check again when done. The first to accept takes it.\n'
+            'Accept only if you are free to start it now, else decline (that '
+            'only stops these offers). The first to accept takes it.\n'
             f"Accept:  curl -s -X POST '{base}/accept?agent={you}'\n"
             f"Decline: curl -s '{base}/decline?agent={you}' "
             "--data-urlencode 'note=<why>'\n"
@@ -1142,8 +1141,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status: Literal['pending', 'accepted', 'cancelled'] | None = None,
         limit: int = Query(50, ge=1, le=500),
     ) -> list[dict[str, Any]]:
-        '''Tasks, pending first. ``agent``: only the pending tasks open to that
-        session (it is a target and has not declined); a check-in.'''
+        '''Tasks, pending first. ``agent``: only the pending tasks that session
+        is a target of, each with ``declined`` (true if it turned it down); a
+        check-in.'''
         if agent is not None:
             return db.open_tasks(require_agent(agent))
         return db.list_tasks(status=status, limit=limit)

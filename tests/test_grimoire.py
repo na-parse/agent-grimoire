@@ -1534,8 +1534,10 @@ def test_accept_decline_and_cancel(client: TestClient) -> None:
                     data={'note': 'busy with a release'})
     assert r.status_code == 200
     assert r.json()['declines'][0]['note'] == 'busy with a release'
-    assert client.get('/api/tasks', params={'agent': A}).json() == []
-    assert len(client.get('/api/tasks', params={'agent': B}).json()) == 1
+    # a decline only stops offers: the task stays listed for A, marked
+    mine = client.get('/api/tasks', params={'agent': A}).json()
+    assert [(t['id'], t['declined']) for t in mine] == [(task['id'], True)]
+    assert client.get('/api/tasks', params={'agent': B}).json()[0]['declined'] is False
 
     done = client.post(f'{url}/accept', json={'agent': B}).json()
     assert done['status'] == 'accepted' and done['closed_by'] == B
@@ -1594,12 +1596,16 @@ def test_tasks_page(client: TestClient) -> None:
 def test_mcp_tasks(client: TestClient) -> None:
     A = register(client, label='runner')
     B = register(client, label='runner', machine='db01')
-    assert ok(client, 'tasks', agent=A) == 'No pending tasks for you.'
+    assert ok(client, 'tasks', agent=A) == 'No pending tasks.'
     t = queue(client, 'runner', 'audit').json()
+    other = queue(client, '@db01', 'backup').json()
     assert ok(client, 'tasks', agent=A).startswith(f'#{t["id"]} for runner at ')
     assert ok(client, 'decline_task', agent=A, task_id=t['id'], note='busy') == (
         f'Declined task #{t["id"]}.'
     )
+    assert '(you declined)\naudit' in ok(client, 'tasks', agent=A)
+    queue_all = ok(client, 'tasks', agent=A, everyone=True)
+    assert f'#{other["id"]} for @db01' in queue_all and 'audit' in queue_all
     assert ok(client, 'accept_task', agent=B, task_id=t['id']).endswith('Task:\naudit')
     taken, error = call(client, 'accept_task', agent=A, task_id=t['id'])
     assert error and 'already accepted' in taken
@@ -1613,15 +1619,15 @@ def test_declines_reset_on_register_and_reoffer(client: TestClient) -> None:
     for name in (A, B):
         client.post(f'{url}/decline', params={'agent': name}, data={'note': 'busy'})
         bodies(client, name)
-    assert client.get('/api/tasks', params={'agent': A}).json() == []
+    assert client.get('/api/tasks', params={'agent': A}).json()[0]['declined']
 
     # a new session under the same name gets a new chance
     backdate(client, A, 3600)
     r = client.post('/api/agents', json={'label': 'worker', 'machine': 'buildbox',
                                          'takeover': True})
     assert r.status_code == 201
-    assert [t['id'] for t in client.get('/api/tasks', params={'agent': A}).json()] \
-        == [task['id']]
+    mine = client.get('/api/tasks', params={'agent': A}).json()
+    assert [(t['id'], t['declined']) for t in mine] == [(task['id'], False)]
     assert any(b.startswith(f'Pending task #{task["id"]}') for b in bodies(client, A))
     assert [d['agent'] for d in client.get(url).json()['declines']] == [B]
 

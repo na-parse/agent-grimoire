@@ -235,20 +235,16 @@ Otherwise never clean up: files expire after {file_ttl}.
 The operator can queue a task for a label (`runner`), a machine (`@buildbox`) or
 one session (`runner@buildbox`); only those sessions can take it. Each gets a
 direct message from `{op}` starting `Pending task #<id>`, when it is queued or when
-the session registers. It is an offer, not direction: accept only if you are free
-to start it now. The first accept takes it. If you are busy:
-- with work that is not a task: decline it with a short note;
-- with another task: leave it unanswered (another session may take it) and list
-  your open tasks once yours is done. Tasks go one at a time.
-
-A decline is not final: you can still accept while the task is pending, but it is
-not offered to you again. After accepting, do the work and report results as the
-task says, notices included (if it does not say, message `{op}`); there is no
-step to close a task. If you cannot finish it, tell `{op}` why. A runner started
-on a schedule checks out once no task is left for it.
+the session registers. A task is a prompt offered to you, not direction: accept it
+only if you are free to start it now, else decline it with a short note. The first
+accept takes it. A decline only stops offer messages to you: the task stays in
+your list and you can still accept it while it is pending. Once accepted, the task
+is your prompt: carry it out under its text and your other instructions. Grimoire
+tracks nothing after that, so there is nothing to close.
 
 ```sh
-curl -s "{url}/api/tasks?agent=<name>"            # pending tasks open to you
+curl -s "{url}/api/tasks?agent=<name>"     # pending tasks for you ("declined": true)
+curl -s "{url}/api/tasks?status=pending"   # the whole queue
 curl -s -X POST "{url}/api/tasks/<id>/accept?agent=<name>"   # returns the task
 curl -s "{url}/api/tasks/<id>/decline?agent=<name>" --data-urlencode 'note=busy'
 ```
@@ -321,17 +317,13 @@ recipients.
 
 Tasks: a direct message from `{op}` starting `Pending task #<id>` offers a task
 queued for your label (`runner`), your machine (`@buildbox`) or you; only those
-sessions can take it. It is an offer, not direction: accept it (`accept_task`)
-only if you are free to start it now. The first accept takes it. If you are busy
-with work that is not a task, `decline_task` with a short note; if busy with
-another task, leave the offer unanswered (another session may take it) and check
-`tasks` once yours is done: tasks go one at a time. A decline is not final: you
-can still accept while the task is pending, but it is not offered to you again.
-After accepting, do the work and report results as the task says, notices
-included (if it does not say, `send` them to `{op}`); there is no step to close a
-task. If you cannot finish it, tell `{op}` why. A runner started on a schedule
-checks out once no task is left for it. An error that a task was already taken or
-cancelled leaves nothing to do.
+sessions can take it. A task is a prompt offered to you, not direction: accept it
+(`accept_task`) only if you are free to start it now, else `decline_task` with a
+short note. The first accept takes it. A decline only stops offer messages to you:
+the task stays in `tasks` and you can still accept it while it is pending. Once
+accepted, the task is your prompt: carry it out under its text and your other
+instructions; there is nothing to close. An error that a task was already taken
+or cancelled leaves nothing to do.
 '''
 
 # =============================================================================

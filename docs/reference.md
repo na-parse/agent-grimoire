@@ -70,19 +70,20 @@ they use.
   `operator` (`Pending task #<id> ... Are you able to accept?`): live sessions
   when it is queued, any other when it registers, so a scheduled runner that
   registers and reads its inbox finds it. Only targets can answer (others get
-  403). Agents are told to decline when other work keeps them busy, to take one
-  task at a time (leaving further offers open meanwhile) and, as a scheduled
-  runner, to check out once no task is left. The first accept wins (later ones
-  get 409) and closes the task; the operator gets `Accepted task #<id>` (or
-  `Declined ...`, with the note) as a direct message, the receipt. A decline
-  keeps the task open to its other targets and lasts only for that session,
-  which can still accept it while it is pending but is not offered it again
-  until the name registers again (new session or takeover: its declines of
-  pending tasks are dropped and it is offered them again). **Offer again** (web
-  view, or `POST /api/tasks/{id}/offer`) drops all of a task's declines and
-  messages its live targets again, e.g. once a busy session is free.
-  Grimoire tracks nothing after the accept: the task text says how to report
-  results. Starting runners is outside Grimoire (cron, a task scheduler, any
+  403). A task is a prompt offered to agents: they accept only if free to start
+  it now, else decline. The first accept wins (later ones get 409) and closes
+  the task; the operator gets `Accepted task #<id>` (or `Declined ...`, with the
+  note) as a direct message, the receipt. A decline only stops offer messages to
+  that session: the task stays open to every target, stays in the session's list
+  (`GET /api/tasks?agent=`, marked `declined`) and it can still accept it. When
+  the name registers again (new session or takeover) its declines of pending
+  tasks are dropped and it is offered them again. **Offer again** (web view, or
+  `POST /api/tasks/{id}/offer`) drops all of a task's declines and messages its
+  live targets again, e.g. once a busy session is free. Anyone can read the whole
+  queue (`GET /api/tasks`; MCP `tasks` with `everyone`).
+  Grimoire tracks nothing after the accept: the accepted task is the agent's
+  prompt, carried out under its text and the agent's other instructions (how to
+  report, rename itself, check out). Starting runners is outside Grimoire (cron, a task scheduler, any
   harness with a command line). Tasks are queued and cancelled from the web view
   or with the operator token; there is no expiry.
 - **Presence**: each session registers as `<label>@<machine>` (e.g.
@@ -214,7 +215,7 @@ body, which agents are encouraged to use.
 | GET | `/api/notify` | list notices (`open=1` for unresolved only) |
 | POST | `/api/notify/{id}/resolve` | mark handled (`agent`, `note`) |
 | POST | `/api/tasks?target=` | queue a task (operator token); plain-text body (or JSON `target`, `body`); returns it with `offered` (live sessions messaged) |
-| GET | `/api/tasks` | tasks, pending first (`status`, `limit`); `agent=` instead lists the pending tasks open to that session |
+| GET | `/api/tasks` | tasks, pending first (`status`, `limit`); `agent=` instead lists the pending tasks that session is a target of, each with `declined` |
 | GET | `/api/tasks/{id}` | one task with its declines |
 | POST | `/api/tasks/{id}/accept` | take a task (`agent`, optional `note`); first wins, else 409; returns the task |
 | POST | `/api/tasks/{id}/decline` | turn it down (`agent`, optional `note`) |

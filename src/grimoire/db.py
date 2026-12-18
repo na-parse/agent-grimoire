@@ -670,18 +670,20 @@ class GrimoireDB:
         return [self._with_declines(r) for r in rows.fetchall()]
 
     def open_tasks(self, agent: str) -> list[dict[str, Any]]:
-        '''Pending tasks whose target matches ``agent`` and it has not declined.'''
+        '''Pending tasks whose target matches ``agent``, oldest first; ``declined``
+        says whether it turned one down (a decline only stops offers to it).'''
         label, _, machine = agent.partition('@')
         rows = self.conn.execute(
-            '''SELECT * FROM tasks t WHERE status = 'pending'
+            '''SELECT * FROM tasks WHERE status = 'pending'
                  AND (label IS NULL OR label = ?)
                  AND (machine IS NULL OR machine = ?)
-                 AND NOT EXISTS (SELECT 1 FROM task_declines d
-                                 WHERE d.task_id = t.id AND d.agent = ?)
                ORDER BY id''',
-            (label, machine, agent),
+            (label, machine),
         )
-        return [self._with_declines(r) for r in rows.fetchall()]
+        tasks = [self._with_declines(r) for r in rows.fetchall()]
+        for t in tasks:
+            t['declined'] = any(d['agent'] == agent for d in t['declines'])
+        return tasks
 
     def close_task(self, task_id: int, status: str, by: str) -> bool:
         '''Close a pending task as ``status`` by ``by``; False if it was not pending.

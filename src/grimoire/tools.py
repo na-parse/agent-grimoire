@@ -296,23 +296,32 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
     # -------------------------------------------------------------------------
 
     @add
-    async def tasks(agent: Agent) -> str:
-        '''Pending tasks from the operator open to you (you are a target and have
-        not declined). Each also arrives as a direct message.'''
-        found = await call('GET', '/api/tasks', params={'agent': agent})
+    async def tasks(
+        agent: Agent,
+        everyone: Annotated[bool, Field(
+            description='The whole pending queue, not only tasks for you')] = False,
+    ) -> str:
+        '''Pending operator tasks you are a target of, oldest first, marked if
+        you declined (you can still accept those). everyone=true lists the whole
+        queue.'''
+        if everyone:
+            found = await call('GET', '/api/tasks', params={'status': 'pending'})
+        else:
+            found = await call('GET', '/api/tasks', params={'agent': agent})
         return '\n\n'.join(
-            f'#{t["id"]} for {t["target"]} at {t["created_at"]}\n{t["body"]}'
+            f'#{t["id"]} for {t["target"]} at {t["created_at"]}'
+            f'{" (you declined)" if t.get("declined") else ""}\n{t["body"]}'
             for t in found
-        ) or 'No pending tasks for you.'
+        ) or 'No pending tasks.'
 
     @add
     async def accept_task(
         agent: Agent, task_id: int,
         note: Annotated[str, Field(description='Optional note for the operator')] = '',
     ) -> str:
-        '''Take a task: only when you are free to start it now, one at a time.
-        The first accept wins; then do the work and report results as the task
-        says (no close step).'''
+        '''Take a task while it is pending: only when you are free to start it
+        now. The first accept wins. The task is a prompt: carry it out under its
+        text and your other instructions; there is nothing to close.'''
         fields = {'agent': agent, 'note': note}
         t = await call('POST', f'/api/tasks/{task_id}/accept', json=fields)
         return f'You accepted task #{task_id} at {t["closed_at"]}. Task:\n{t["body"]}'
@@ -322,11 +331,9 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         agent: Agent, task_id: int,
         note: Annotated[str, Field(description='Why, e.g. already busy')] = '',
     ) -> str:
-        '''Turn a task down when work that is not a task keeps you busy (while
-        you do another task, leave offers unanswered instead). It stays open to
-        its other targets and you can still accept it while pending, but it is
-        offered to you again only if the operator re-offers it or you register
-        anew.'''
+        '''Turn down a task you are not free to start now. This only stops
+        offer messages to you: it stays in your `tasks` list and you can still
+        accept it while it is pending.'''
         fields = {'agent': agent, 'note': note}
         await call('POST', f'/api/tasks/{task_id}/decline', json=fields)
         return f'Declined task #{task_id}.'
