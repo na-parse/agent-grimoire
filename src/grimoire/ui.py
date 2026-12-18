@@ -18,7 +18,7 @@ from html import escape
 from typing import Any, NamedTuple
 from urllib.parse import quote
 
-from .config import BODY_MAX, OPERATOR
+from .config import BODY_MAX, OPERATOR, TASK_MAX
 
 
 class Nav(NamedTuple):
@@ -27,6 +27,7 @@ class Nav(NamedTuple):
     open_notices: int = 0
     unread: int = 0  # direct messages to the operator not yet seen in the inbox
     operator: bool = False  # signed in as the operator
+    tasks: int = 0  # pending tasks
 
 # `file:<id>` references in message bodies become download links
 FILE_REF = re.compile(r'\bfile:([a-z0-9]{8})\b')
@@ -61,6 +62,7 @@ PRIORITY_LABEL = {
 TABS = (
     ('overview', '/ui', 'Overview'),
     ('inbox', '/ui/inbox', 'Inbox'),
+    ('tasks', '/ui/tasks', 'Tasks'),
     ('agents', '/ui/agents', 'Agents'),
     ('channels', '/ui/channels', 'Channels'),
     ('files', '/ui/files', 'Files'),
@@ -167,6 +169,11 @@ button.link[aria-pressed="true"] { background: var(--soft); border-color: var(--
 .resolve input { margin: 0; flex: 1; padding: 5px 9px; }
 .resolve button { padding: 5px 12px; }
 .login { padding: 18px 20px; max-width: 460px; }
+.queue { padding: 16px 20px 18px; margin-bottom: 18px; }
+.calm.queue-note { margin-bottom: 18px; }
+.queue .actions { display: flex; justify-content: flex-end; }
+.notice .declines { margin: 8px 0 0; padding-left: 18px; font-size: 14px;
+                    color: var(--muted); }
 .reply { padding: 0 0 10px; margin: -6px 0 0 -8px; }  /* text-aligned link */
 .host { white-space: nowrap; }
 /* unread: the bar sits in the panel's gutter, like operator messages */
@@ -423,6 +430,10 @@ footer { max-width: 1180px; margin: 0 auto; padding: 0 20px 32px; font-size: 14p
   .msg .meta .where.to-many { display: flex; flex-wrap: wrap; gap: 0 10px; order: 2;
                       flex-basis: 100%; }
   .rail .chan-list li:nth-child(n+5) { display: none; } }
+/* six tabs no longer fit one phone-width row: two even rows, none scrolled away */
+@media (max-width: 430px) {
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .tabs a { padding: 8px 6px; text-align: center; } }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 '''
 
@@ -522,6 +533,7 @@ def _page(
     badges = {
         'overview': _badge(nav.open_notices, 'open notices'),
         'inbox': _badge(nav.unread, 'unread messages'),
+        'tasks': _badge(nav.tasks, 'pending tasks'),
     }
     links = []
     for key, href, label in TABS:
@@ -788,6 +800,80 @@ SIGN_IN_DIALOG = '''<dialog id="compose" aria-labelledby="compose-title">
  autocomplete="current-password"></label>
 <div class="actions"><button type="button" class="quiet" data-close>Cancel</button>
 <button type="submit">Sign in</button></div></form></dialog>'''
+
+
+def _task(t: dict[str, Any], names: Collection[str], operator: bool) -> str:
+    '''One task as a ribbon card like a notice: open (blue) or closed (grey).'''
+    declines = ''.join(
+        f'<li>Declined by {_agent_link(d["agent"])} {_ago(d["declined_at"])}'
+        f'{": " + escape(d["note"]) if d["note"] else ""}</li>'
+        for d in t['declines']
+    )
+    foot = f'<ul class="declines">{declines}</ul>' if declines else ''
+    if t['status'] == 'pending' and operator:
+        foot += (
+            '<div class="resolve">'
+            f'<form method="post" action="/ui/tasks/{t["id"]}/offer"><button '
+            'class="quiet">Offer again</button></form>'
+            f'<form method="post" action="/ui/tasks/{t["id"]}/cancel"><button '
+            'class="quiet">Cancel task</button></form></div>'
+        )
+    elif t['status'] != 'pending':
+        by = t['closed_by']
+        who = 'the operator' if by == OPERATOR else _agent_link(by)
+        foot = (
+            f'<div class="resolution">{t["status"].title()} by {who} '
+            f'{_ago(t["closed_at"])}</div>{foot}'
+        )
+    cls = 'notice pri-default' + ('' if t['status'] == 'pending' else ' done')
+    return (
+        f'<article class="{cls}" id="t{t["id"]}"><div class="meta">'
+        f'<span class="pri">{t["status"].title()}</span>'
+        f'<span class="who">for <code>{escape(t['target'])}</code></span>'
+        f'<span>task {t["id"]}</span>'
+        f'<span class="stamp">{_ago(t["created_at"])}</span></div>'
+        f'<div class="body">{_rich(t["body"], names)}</div>{foot}</article>'
+    )
+
+
+def render_tasks(
+    title: str,
+    tasks: list[dict[str, Any]],
+    nav: Nav,
+    names: Collection[str] = (),
+    flash: str = '',
+    draft: dict[str, str] | None = None,
+) -> str:
+    '''Queued tasks, pending first, with the operator's form to queue one.'''
+    d = draft or {}
+    form = f'''<form class="panel queue" method="post" action="/ui/tasks">
+<label>For <small>(a worker label <code>runner</code>, a machine
+<code>@buildbox</code>, or one session <code>runner@buildbox</code>)</small>
+<input name="target" value="{escape(d.get('target', ''))}" required
+ autocomplete="off"></label>
+<label>Task <small>(include how to report results)</small><textarea name="body"
+ rows="6" maxlength="{TASK_MAX}" required>{escape(d.get('body', ''))}</textarea>
+</label><div class="actions"><button type="submit">Queue task</button></div>
+</form>''' if nav.operator else (
+        '<p class="calm queue-note"><a href="/ui/login?next=/ui/tasks">Sign in</a> '
+        'to queue tasks.</p>'
+    )
+    pending = [t for t in tasks if t['status'] == 'pending']
+    done = [t for t in tasks if t['status'] != 'pending']
+    body = ''.join(_task(t, names, nav.operator) for t in pending) or (
+        '<p class="empty">No pending tasks.</p>'
+    )
+    if done:
+        body += (
+            f'<details class="resolved"><summary>{len(done)} closed</summary>'
+            f'{"".join(_task(t, names, False) for t in done)}</details>'
+        )
+    banner = f'<div class="flash" role="alert">{escape(flash)}</div>' if flash else ''
+    main = f'''{banner}<div class="head"><div><h1>Tasks</h1>
+<p class="lede">Matching sessions get a task as a direct message; the first to
+accept takes it. Results come back however the task asks.</p></div></div>
+{form}<section class="notices">{body}</section>'''
+    return _page(title, 'tasks', main, nav)
 
 
 def _share(used: int, capacity: int) -> tuple[float, str]:

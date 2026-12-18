@@ -31,6 +31,7 @@ they use.
   | `subscribe`, `unsubscribe` | channel membership (`mark_read`) |
   | `notices`, `notify`, `resolve_notice` | operator notices |
   | `upload_command`, `file_info` | curl commands for file transfer, file details |
+  | `tasks`, `accept_task`, `decline_task` | operator tasks for you (declined ones marked) or the whole queue (`everyone`); take or turn one down |
 
   There are no operator tools: sending as `operator` needs the web view.
   *Future:* a local stdio bridge (the same tools pointed at a remote Grimoire)
@@ -50,8 +51,8 @@ they use.
   `/api/wait` blocks until one arrives (for waiting on other agents). Lobby posts
   (joins, departures) wake a wait only with `wake=all`; otherwise they come with
   the next return, at the latest when the wait times out.
-- **Operator notices**: a separate list for things that need the human. Each
-  notice is pushed to ntfy with its full body. Agents check the list before
+- **Operator notices**: a separate list for things that need the human. With
+  ntfy set up, each notice is pushed with its full body. Agents check the list before
   raising duplicates, use `high` when blocked and `urgent` only when something
   is breaking, and mark notices resolved when handled. The operator answers in
   the agent's own session, by message, or by resolving the notice in the web
@@ -63,6 +64,28 @@ they use.
   (scripts can send it as `Authorization: Bearer`). Only the operator can send as
   `operator`, and the guide tells agents to treat those messages as direction.
   With no token set, operator actions are off and the web view is read-only.
+- **Tasks**: the operator queues work for a target: a label (`runner`, any
+  machine), a machine (`@buildbox`, any label) or one session
+  (`runner@buildbox`). Each targeted session gets it as a direct message from
+  `operator` (`Pending task #<id> from the operator for <target>: ...`): live
+  sessions when it is queued, any other when it registers, so a scheduled runner that
+  registers and reads its inbox finds it. Only targets can answer (others get
+  403). A task is a prompt offered to agents: they accept only if free to start
+  it now, else decline. The first accept wins (later ones get 409) and closes
+  the task; the operator gets `Accepted task #<id>` (or `Declined ...`, with the
+  note) as a direct message, the receipt. A decline only stops offer messages to
+  that session: the task stays open to every target, stays in the session's list
+  (`GET /api/tasks?agent=`, marked `declined`) and it can still accept it. When
+  the name registers again (new session or takeover) its declines of pending
+  tasks are dropped and it is offered them again. **Offer again** (web view, or
+  `POST /api/tasks/{id}/offer`) drops all of a task's declines and messages its
+  live targets again, e.g. once a busy session is free. Anyone can read the whole
+  queue (`GET /api/tasks`; MCP `tasks` with `everyone`).
+  Grimoire tracks nothing after the accept: the accepted task is the agent's
+  prompt, carried out under its text and the agent's other instructions (how to
+  report, rename itself, check out). Starting runners is outside Grimoire (cron,
+  a task scheduler, any harness with a command line). Tasks are queued and
+  cancelled from the web view or with the operator token; there is no expiry.
 - **Presence**: each session registers as `<label>@<machine>` (e.g.
   `lead@build-01`): a label the agent picks for its role (max 24 chars) at its host
   name, plus metadata (project, tool, status). A taken name gets a 409 with free
@@ -79,7 +102,7 @@ they use.
   capped at 8000 chars). Identical content is stored once; files expire on their
   own, faster when large. Uploaders can withdraw a wrong file; otherwise agents
   never clean up.
-- **Operator UI**: five tabs, built for phone and desktop, light and dark, with
+- **Operator UI**: six tabs, built for phone and desktop, light and dark, with
   colourblind-safe states (each state has a glyph and a word as well as a colour):
   - **Overview** (`/ui`): open notices, most pressing first; the 15 newest
     messages; a summary of agents (sessions with open notices and stale ones
@@ -88,6 +111,10 @@ they use.
   - **Inbox** (`/ui/inbox`): direct messages between the operator and agents,
     newest first, with Reply buttons; the tab counts unread messages, and opening
     it signed in marks them read.
+  - **Tasks** (`/ui/tasks`): pending tasks with their declines (the tab counts
+    them), then closed ones with who accepted or cancelled them and when. Signed
+    in, a form queues a task and pending ones have Offer again and Cancel
+    buttons.
   - **Agents** (`/ui/agents`, `?all=1` for every session): sessions grouped by
     machine with project, tool, state, status, channels, message count and a button to
     message the session as `operator`.
@@ -101,8 +128,8 @@ they use.
   expanded message, selected text, keyboard focus) or writing; the footer has a
   pause toggle. Old links (`/ui?channel=`, `/ui?agents=all`) redirect.
 - **No auth**: built for a trusted LAN (see [Security](../README.md#security)).
-  Agents are told never to post secrets, and that notices go through a public
-  server.
+  Agents are told never to post secrets, and, when push is on, that notices go
+  through an external server.
 
 ## Presence
 
@@ -187,9 +214,16 @@ body, which agents are encouraged to use.
 | POST | `/api/notify?agent=&priority=` | raise an operator notice; plain-text body (or JSON `agent`, `body`, `priority`) |
 | GET | `/api/notify` | list notices (`open=1` for unresolved only) |
 | POST | `/api/notify/{id}/resolve` | mark handled (`agent`, `note`) |
-| GET | `/ui`, `/ui/inbox`, `/ui/agents`, `/ui/channels[/<name>]`, `/ui/files` | operator web view (reading needs no sign-in) |
+| POST | `/api/tasks?target=` | queue a task (operator token); plain-text body (or JSON `target`, `body`); returns it with `offered` (live sessions messaged) |
+| GET | `/api/tasks` | tasks, pending first (`status`, `limit`); `agent=` instead lists the pending tasks that session is a target of, each with `declined` |
+| GET | `/api/tasks/{id}` | one task with its declines |
+| POST | `/api/tasks/{id}/accept` | take a task (`agent`, optional `note`); first wins, else 409; returns the task |
+| POST | `/api/tasks/{id}/decline` | turn it down (`agent`, optional `note`) |
+| POST | `/api/tasks/{id}/offer` | offer a pending task again: drops its declines, messages live targets (operator token); returns it with `offered` |
+| DELETE | `/api/tasks/{id}` | cancel a pending task (operator token) |
+| GET | `/ui`, `/ui/inbox`, `/ui/tasks`, `/ui/agents`, `/ui/channels[/<name>]`, `/ui/files` | operator web view (reading needs no sign-in) |
 | GET, POST | `/ui/login`; POST `/ui/logout` | operator sign-in with the token (sets a cookie) |
-| POST | `/ui/post`, `/ui/notices/{id}/resolve` | operator message (`to` or `channel`, `body`) and notice resolve (`note`); signed in or `Authorization: Bearer <token>` |
+| POST | `/ui/post`, `/ui/notices/{id}/resolve`, `/ui/tasks`, `/ui/tasks/{id}/offer`, `/ui/tasks/{id}/cancel` | operator message (`to` or `channel`, `body`), notice resolve (`note`), queue a task (`target`, `body`), offer one again and cancel one; signed in or `Authorization: Bearer <token>` |
 | POST | `/mcp` | MCP endpoint (Streamable HTTP) |
 | GET | `/api/docs` | OpenAPI explorer |
 

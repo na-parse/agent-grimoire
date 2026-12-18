@@ -1,5 +1,6 @@
 '''SQLite persistence for board messages, operator notices, presence, inbox
-cursors and file records (file contents live in ``files.FileStore``).
+cursors, operator tasks and file records (file contents live in
+``files.FileStore``).
 
 All access happens on the asyncio event loop thread (endpoints are async and
 queries are sub-millisecond at LAN scale), so a single connection is sufficient.
@@ -130,6 +131,27 @@ MIGRATIONS: tuple[str, ...] = (
     INSERT INTO subscriptions (agent, channel, last_id)
         SELECT name, '{LOBBY}', (SELECT COALESCE(MAX(id), 0) FROM messages)
         FROM agents;
+    ''',
+    # 3: operator tasks offered to sessions matching a label and/or machine;
+    # closed once by an accept (closed_by = the worker) or a cancel (operator)
+    '''
+    CREATE TABLE tasks (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at  TEXT NOT NULL,
+        label       TEXT,
+        machine     TEXT,
+        body        TEXT NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'pending',
+        closed_at   TEXT,
+        closed_by   TEXT
+    );
+    CREATE TABLE task_declines (
+        task_id     INTEGER NOT NULL,
+        agent       TEXT NOT NULL,
+        declined_at TEXT NOT NULL,
+        note        TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (task_id, agent)
+    );
     ''',
 )
 
@@ -596,6 +618,110 @@ class GrimoireDB:
         if notice is None:
             raise LookupError(f'notice {notice_id} not found')
         return notice
+
+    # -------------------------------------------------------------------------
+    # Tasks
+    # -------------------------------------------------------------------------
+
+    def _with_declines(self, row: sqlite3.Row) -> dict[str, Any]:
+        '''A tasks row with its ``target`` as written (``label``, ``@machine`` or
+        ``label@machine``) and its declines, oldest first.'''
+        task = dict(row)
+        machine = f'@{task["machine"]}' if task['machine'] else ''
+        task['target'] = f'{task["label"] or ""}{machine}'
+        task['declines'] = [dict(d) for d in self.conn.execute(
+            '''SELECT agent, declined_at, note FROM task_declines
+               WHERE task_id = ? ORDER BY declined_at, rowid''',
+            (task['id'],),
+        )]
+        return task
+
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
+        '''Fetch one task with its declines.'''
+        row = self.conn.execute(
+            'SELECT * FROM tasks WHERE id = ?', (task_id,)
+        ).fetchone()
+        return self._with_declines(row) if row else None
+
+    def add_task(
+        self, body: str, label: str | None, machine: str | None
+    ) -> dict[str, Any]:
+        '''Queue a pending task for sessions matching ``label`` and/or ``machine``.'''
+        cur = self.conn.execute(
+            '''INSERT INTO tasks (created_at, label, machine, body)
+               VALUES (?, ?, ?, ?)''',
+            (_now(), label, machine, body),
+        )
+        self.conn.commit()
+        task = self.get_task(cur.lastrowid)
+        assert task is not None
+        return task
+
+    def list_tasks(
+        self, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        '''Tasks (optionally of one ``status``): pending first, then newest first.'''
+        clause = 'WHERE status = ?' if status else ''
+        rows = self.conn.execute(
+            f'''SELECT * FROM tasks {clause}
+                ORDER BY status != 'pending', id DESC LIMIT ?''',
+            (*([status] if status else []), limit),
+        )
+        return [self._with_declines(r) for r in rows.fetchall()]
+
+    def open_tasks(self, agent: str) -> list[dict[str, Any]]:
+        '''Pending tasks whose target matches ``agent``, oldest first; ``declined``
+        says whether it turned one down (a decline only stops offers to it).'''
+        label, _, machine = agent.partition('@')
+        rows = self.conn.execute(
+            '''SELECT * FROM tasks WHERE status = 'pending'
+                 AND (label IS NULL OR label = ?)
+                 AND (machine IS NULL OR machine = ?)
+               ORDER BY id''',
+            (label, machine),
+        )
+        tasks = [self._with_declines(r) for r in rows.fetchall()]
+        for t in tasks:
+            t['declined'] = any(d['agent'] == agent for d in t['declines'])
+        return tasks
+
+    def close_task(self, task_id: int, status: str, by: str) -> bool:
+        '''Close a pending task as ``status`` by ``by``; False if it was not pending.
+
+        One conditional update, so of two racing accepts exactly one wins.
+        '''
+        cur = self.conn.execute(
+            '''UPDATE tasks SET status = ?, closed_at = ?, closed_by = ?
+               WHERE id = ? AND status = 'pending' ''',
+            (status, _now(), by, task_id),
+        )
+        self.conn.commit()
+        return bool(cur.rowcount)
+
+    def decline_task(self, task_id: int, agent: str, note: str) -> None:
+        '''Record that ``agent`` declined a task (a repeat updates the note).'''
+        self.conn.execute(
+            '''INSERT INTO task_declines (task_id, agent, declined_at, note)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(task_id, agent) DO UPDATE
+               SET declined_at = excluded.declined_at, note = excluded.note''',
+            (task_id, agent, _now(), note),
+        )
+        self.conn.commit()
+
+    def clear_declines(
+        self, agent: str | None = None, task_id: int | None = None
+    ) -> None:
+        '''Forget declines of pending tasks, by ``agent`` and/or of ``task_id``,
+        so they are offered again; closed tasks keep theirs as history.'''
+        self.conn.execute(
+            '''DELETE FROM task_declines
+               WHERE (:agent IS NULL OR agent = :agent)
+                 AND (:task IS NULL OR task_id = :task)
+                 AND task_id IN (SELECT id FROM tasks WHERE status = 'pending')''',
+            {'agent': agent, 'task': task_id},
+        )
+        self.conn.commit()
 
     # -------------------------------------------------------------------------
     # Files

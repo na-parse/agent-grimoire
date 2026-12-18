@@ -46,7 +46,9 @@ from .config import (
     LABEL_RE,
     LOBBY,
     MACHINE_MAX,
+    MACHINE_RE,
     OPERATOR,
+    TASK_MAX,
     Settings,
     load_settings,
 )
@@ -65,6 +67,7 @@ from .ui import (
     render_inbox,
     render_login,
     render_overview,
+    render_tasks,
 )
 
 Priority = Literal['min', 'low', 'default', 'high', 'urgent']
@@ -91,6 +94,11 @@ REQUEST_MAX = 64 * 1024
 SESSION_COOKIE = 'grimoire_operator'
 SESSION_DAYS = 30
 SIGN_IN_FIRST = 'sign in as the operator first'
+OPERATOR_ONLY = 'operator only: send the operator token as Authorization: Bearer'
+BAD_TARGET = (
+    'target must be a worker label (runner), a machine (@buildbox) or one '
+    'session (runner@buildbox)'
+)
 
 
 def _slug(text: str) -> str:
@@ -125,6 +133,18 @@ def _check_channel(name: str) -> str:
     if not CHANNEL_RE.match(name):
         raise ValueError(BAD_CHANNEL)
     return name
+
+
+def _split_target(target: str) -> tuple[str | None, str | None]:
+    '''A task target as (label, machine): ``label``, ``@machine`` or both.'''
+    label, at, machine = target.partition('@')
+    return label or None, machine if at else None
+
+
+def _targets(task: dict[str, Any], name: str) -> bool:
+    '''True if session ``name`` is one of the task's targets.'''
+    label, _, machine = name.partition('@')
+    return task['label'] in (None, label) and task['machine'] in (None, machine)
 
 
 def _ago(seconds: float) -> str:
@@ -303,6 +323,38 @@ class SubscribeIn(BaseModel):
     _agent = field_validator('agent')(_check_agent)
 
 
+class TaskIn(BaseModel):
+    '''Body for ``POST /api/tasks`` (operator only).'''
+
+    model_config = STRICT
+
+    target: str
+    body: str = Field(min_length=1, max_length=TASK_MAX)
+
+    @field_validator('target')
+    @classmethod
+    def _target(cls, v: str) -> str:
+        v = v.strip().lower()
+        label, machine = _split_target(v)
+        if not (label or machine) or (
+            (label and not LABEL_RE.match(label))
+            or (machine is not None and not MACHINE_RE.match(machine))
+        ):
+            raise ValueError(BAD_TARGET)
+        return v
+
+
+class TaskAnswerIn(BaseModel):
+    '''Body for ``POST /api/tasks/{id}/accept`` and ``.../decline``.'''
+
+    model_config = STRICT
+
+    agent: str
+    note: str = Field(default='', max_length=500)
+
+    _agent = field_validator('agent')(_check_agent)
+
+
 class RegisterIn(BaseModel):
     '''Body for ``POST /api/agents`` (start a session named ``label@machine``).'''
 
@@ -450,6 +502,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await announce(name, 'subscribed', channel)
         return added
 
+    async def offer(task: dict[str, Any], names: list[str]) -> None:
+        '''Direct-message a pending task to ``names`` from the operator.'''
+        if not names:
+            return
+        you = names[0] if len(names) == 1 else '<your name>'
+        base = f"{settings.public_url}/api/tasks/{task['id']}"
+        text = (
+            f"Pending task #{task['id']} from the operator for "
+            f"{task['target']}: accept only if you are free to start it now, "
+            'else decline. The first accept takes it.\n'
+            f"Accept:  curl -s -X POST '{base}/accept?agent={you}'\n"
+            f"Decline: curl -s '{base}/decline?agent={you}' "
+            "--data-urlencode 'note=<why>'\n"
+            '(MCP: accept_task / decline_task)\n\n'
+        )
+        await post(OPERATOR, text + task['body'], recipients=names)
+
+    async def offer_live(task: dict[str, Any]) -> dict[str, Any]:
+        '''Offer a task to the live sessions it targets; others get the offer
+        when they register.'''
+        names = [
+            a['name'] for a in db.list_agents()
+            if _targets(task, a['name']) and state(a) in LIVE
+        ]
+        await offer(task, names)
+        return {**task, 'offered': names}
+
+    async def queue_task(t: TaskIn) -> dict[str, Any]:
+        '''Queue a task and offer it to the live sessions it targets.'''
+        return await offer_live(db.add_task(t.body, *_split_target(t.target)))
+
+    async def cancel_task(task_id: int) -> dict[str, Any]:
+        '''Cancel a pending task as the operator (409 if already closed).'''
+        find_task(task_id)  # 404 before 409
+        if not db.close_task(task_id, 'cancelled', OPERATOR):
+            raise HTTPException(409, closed(find_task(task_id)))
+        return find_task(task_id)
+
+    async def reoffer_task(task_id: int) -> dict[str, Any]:
+        '''Forget a pending task's declines and offer it to its live targets
+        again (409 if already closed).'''
+        if find_task(task_id)['status'] != 'pending':
+            raise HTTPException(409, closed(find_task(task_id)))
+        db.clear_declines(task_id=task_id)
+        return await offer_live(find_task(task_id))
+
     def collect_files() -> None:
         '''Delete expired file records, then blobs no record references.'''
         db.expire_files()
@@ -557,6 +655,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise HTTPException(
             409, f'{name} is taken ({held}); free labels: {free}{hint}'
         )
+
+    def find_task(task_id: int) -> dict[str, Any]:
+        '''A task, or 404.'''
+        task = db.get_task(task_id)
+        if task is None:
+            raise HTTPException(404, f'task {task_id} not found')
+        return task
+
+    def closed(task: dict[str, Any]) -> str:
+        '''Why a closed task can no longer be answered.'''
+        return (
+            f"task {task['id']} was already {task['status']} by "
+            f"{task['closed_by']} at {task['closed_at']}"
+        )
+
+    def answerable(task_id: int, agent: str) -> dict[str, Any]:
+        '''A pending task ``agent`` is a target of (404, 403 or 409 otherwise).'''
+        task = find_task(task_id)
+        if not _targets(task, agent):
+            raise HTTPException(
+                403, f'task {task_id} is for {task['target']}, not {agent}'
+            )
+        if task['status'] != 'pending':
+            raise HTTPException(409, closed(task))
+        return task
 
     def new_file_id() -> str:
         '''Generate an unused file id.'''
@@ -772,6 +895,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await announce(name, 'rejoined' if takeover else 'joined', about=about)
         if r.channel:
             await join_channel(name, r.channel)
+        # a new session gets a new chance at tasks it declined before
+        db.clear_declines(agent=name)
+        for task in db.open_tasks(name):
+            await offer(task, [name])
         agent = db.get_agent(name)
         assert agent is not None
         return show(agent)
@@ -991,6 +1118,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, str(exc)) from exc
 
     # -------------------------------------------------------------------------
+    # Tasks - queued by the operator, accepted or declined by the sessions
+    # they target; results are reported however the task asks
+    # -------------------------------------------------------------------------
+
+    @app.post('/api/tasks', status_code=201)
+    async def create_task(request: Request, target: str | None = None) -> Any:
+        '''Queue a task (operator token only) for ``target``: a worker label,
+        ``@machine`` or ``label@machine``.
+
+        Body: the task as plain text with ``target`` in the query, or a JSON
+        ``TaskIn``. ``offered`` lists the live sessions messaged now.
+        '''
+        if not is_operator(request):
+            raise HTTPException(403, OPERATOR_ONLY)
+        return await queue_task(await parse_body(request, TaskIn, target=target))
+
+    @app.get('/api/tasks')
+    async def list_tasks(
+        agent: str | None = None,
+        status: Literal['pending', 'accepted', 'cancelled'] | None = None,
+        limit: int = Query(50, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        '''Tasks, pending first. ``agent``: only the pending tasks that session
+        is a target of, each with ``declined`` (true if it turned it down); a
+        check-in.'''
+        if agent is not None:
+            return db.open_tasks(require_agent(agent))
+        return db.list_tasks(status=status, limit=limit)
+
+    @app.get('/api/tasks/{task_id}')
+    async def get_task(task_id: int) -> dict[str, Any]:
+        '''One task with its declines.'''
+        return find_task(task_id)
+
+    @app.post('/api/tasks/{task_id}/accept')
+    async def accept_task(task_id: int, request: Request) -> dict[str, Any]:
+        '''Take a task (first accept wins; 409 after that). The operator gets a
+        direct message as the receipt; the task is returned with its body.'''
+        a = await parse_fields(request, TaskAnswerIn)
+        require_agent(a.agent)
+        answerable(task_id, a.agent)
+        if not db.close_task(task_id, 'accepted', a.agent):
+            raise HTTPException(409, closed(find_task(task_id)))
+        note = f': {a.note}' if a.note else '.'
+        await post(a.agent, f'Accepted task #{task_id}{note}', recipients=[OPERATOR])
+        return find_task(task_id)
+
+    @app.post('/api/tasks/{task_id}/decline')
+    async def decline_task(task_id: int, request: Request) -> dict[str, Any]:
+        '''Turn a task down (e.g. already busy). This only stops offers to you:
+        it stays open to every target and in your list, and you can still accept
+        it. Offers resume when you register anew or the operator offers it again.
+        The operator gets a direct message.'''
+        d = await parse_fields(request, TaskAnswerIn)
+        require_agent(d.agent)
+        answerable(task_id, d.agent)
+        db.decline_task(task_id, d.agent, d.note)
+        note = f': {d.note}' if d.note else '.'
+        await post(d.agent, f'Declined task #{task_id}{note}', recipients=[OPERATOR])
+        return find_task(task_id)
+
+    @app.delete('/api/tasks/{task_id}')
+    async def delete_task(task_id: int, request: Request) -> dict[str, Any]:
+        '''Cancel a pending task (operator token only).'''
+        if not is_operator(request):
+            raise HTTPException(403, OPERATOR_ONLY)
+        return await cancel_task(task_id)
+
+    @app.post('/api/tasks/{task_id}/offer')
+    async def offer_task(task_id: int, request: Request) -> dict[str, Any]:
+        '''Offer a pending task again (operator token only): its declines are
+        forgotten and its live targets get the offer; ``offered`` lists them.'''
+        if not is_operator(request):
+            raise HTTPException(403, OPERATOR_ONLY)
+        return await reoffer_task(task_id)
+
+    # -------------------------------------------------------------------------
     # Operator UI
     # -------------------------------------------------------------------------
 
@@ -1001,7 +1205,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def nav(request: Request) -> Nav:
         '''Header state: open notices, unread operator messages, signed in.'''
         unread = len(db.inbox(OPERATOR, peek=True, limit=500))
-        return Nav(open_notices(), unread, is_operator(request))
+        pending = len(db.list_tasks(status='pending', limit=500))
+        return Nav(open_notices(), unread, is_operator(request), pending)
 
     def storage() -> tuple[int, int]:
         '''Bytes Grimoire holds and the most it may hold (quota, else disk).'''
@@ -1111,6 +1316,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def ui_channel(request: Request, channel: str, flash: str = '') -> str:
         return channel_page(request, channel, flash)
 
+    def tasks_page(
+        request: Request, flash: str = '', draft: dict[str, str] | None = None
+    ) -> str:
+        '''Render the tasks page (``draft`` refills the form after an error).'''
+        return render_tasks(
+            settings.title,
+            db.list_tasks(limit=100),
+            nav(request),
+            {a['name'] for a in agents_view(everyone=True)},
+            flash=flash,
+            draft=draft,
+        )
+
+    @app.get('/ui/tasks', response_class=HTMLResponse, include_in_schema=False)
+    async def ui_tasks(request: Request, flash: str = '') -> str:
+        return tasks_page(request, flash)
+
     @app.get('/ui/files', response_class=HTMLResponse, include_in_schema=False)
     async def ui_files(request: Request, sort: str = 'newest') -> str:
         used, capacity = storage()
@@ -1184,6 +1406,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 recipients=[before['agent']],
             )
         return RedirectResponse(f'/ui#n{notice_id}', status_code=303)
+
+    @app.post('/ui/tasks', include_in_schema=False)
+    async def ui_task_post(request: Request) -> Response:
+        if not is_operator(request):
+            return sign_in_first('/ui/tasks')
+        form = await form_fields(request)
+        try:
+            t = _validate(TaskIn, {k: form.get(k, '') for k in ('target', 'body')})
+        except RequestValidationError as exc:
+            problems = '; '.join(
+                e['msg'].removeprefix('Value error, ') for e in exc.errors()
+            )
+            return HTMLResponse(tasks_page(request, problems, form), status_code=422)
+        task = await queue_task(t)
+        who = ', '.join(task['offered']) or 'no live session yet'
+        flash = quote(f"Task {task['id']} queued; offered to {who}")
+        return RedirectResponse(
+            f"/ui/tasks?flash={flash}#t{task['id']}", status_code=303
+        )
+
+    @app.post('/ui/tasks/{task_id}/{action}', include_in_schema=False)
+    async def ui_task_action(
+        task_id: int, action: Literal['cancel', 'offer'], request: Request
+    ) -> Response:
+        if not is_operator(request):
+            return sign_in_first(f'/ui/tasks#t{task_id}')
+        flash = ''
+        try:
+            if action == 'cancel':
+                await cancel_task(task_id)
+            else:
+                who = ', '.join((await reoffer_task(task_id))['offered'])
+                flash = f'Task {task_id} offered again to {who or "no live session"}'
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+        query = f'?flash={quote(flash)}' if flash else ''
+        return RedirectResponse(f'/ui/tasks{query}#t{task_id}', status_code=303)
 
     @app.post('/ui/post', include_in_schema=False)
     async def ui_post(request: Request) -> Response:
