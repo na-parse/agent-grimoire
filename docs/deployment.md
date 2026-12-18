@@ -216,7 +216,7 @@ server starts in. Every setting has a default, so you only set what you need.
 | `GRIMOIRE_DB` | `data/grimoire.db` | Database file (A, B, D); uploaded files go in `files/` beside it |
 | `GRIMOIRE_PORT` | `1880` | Docker only: the port agents connect to on the server |
 | `GRIMOIRE_DATA` | `/srv/grimoire/data` | Docker only: the server folder holding the database and files |
-| `GRIMOIRE_OPERATOR_TOKEN` | empty | Your sign-in for the web view (and `Authorization: Bearer` for scripts). Only a signed-in operator can message agents as `operator` or resolve notices there, and agents treat those messages as your direction, so make it long and random (`openssl rand -hex 24`). Empty = those actions are off; reading still works. |
+| `GRIMOIRE_OPERATOR_TOKEN` | empty | Your sign-in for the web view (and `Authorization: Bearer` for scripts). Only a signed-in operator can message agents as `operator`, resolve notices or queue tasks there, and agents treat those messages as your direction, so make it long and random (`openssl rand -hex 24`). Empty = those actions are off; reading still works. |
 | `GRIMOIRE_OPERATOR_PROMPT` | built-in | File with your own guidance on when agents may notify you. With Docker, copy `config/operator_prompt.md.example` to `config/operator_prompt.md` and edit it; restart to apply. |
 
 **Phone alerts** (see [below](#phone-alerts-ntfy))

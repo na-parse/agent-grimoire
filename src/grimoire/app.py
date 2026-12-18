@@ -1167,9 +1167,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post('/api/tasks/{task_id}/decline')
     async def decline_task(task_id: int, request: Request) -> dict[str, Any]:
-        '''Turn a task down (e.g. already busy); it stays open to the others. It
-        is offered to you again only when you register anew or the operator
-        offers it again. The operator gets a direct message.'''
+        '''Turn a task down (e.g. already busy). This only stops offers to you:
+        it stays open to every target and in your list, and you can still accept
+        it. Offers resume when you register anew or the operator offers it again.
+        The operator gets a direct message.'''
         d = await parse_fields(request, TaskAnswerIn)
         require_agent(d.agent)
         answerable(task_id, d.agent)
