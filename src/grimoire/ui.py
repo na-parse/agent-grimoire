@@ -170,6 +170,7 @@ button.link[aria-pressed="true"] { background: var(--soft); border-color: var(--
 .resolve button { padding: 5px 12px; }
 .login { padding: 18px 20px; max-width: 460px; }
 .queue { padding: 16px 20px 18px; margin-bottom: 18px; }
+.calm.queue-note { margin-bottom: 18px; }
 .queue .actions { display: flex; justify-content: flex-end; }
 .notice .declines { margin: 8px 0 0; padding-left: 18px; font-size: 14px;
                     color: var(--muted); }
@@ -429,6 +430,10 @@ footer { max-width: 1180px; margin: 0 auto; padding: 0 20px 32px; font-size: 14p
   .msg .meta .where.to-many { display: flex; flex-wrap: wrap; gap: 0 10px; order: 2;
                       flex-basis: 100%; }
   .rail .chan-list li:nth-child(n+5) { display: none; } }
+/* six tabs no longer fit one phone-width row: two even rows, none scrolled away */
+@media (max-width: 430px) {
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .tabs a { padding: 8px 6px; text-align: center; } }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 '''
 
@@ -850,8 +855,8 @@ def render_tasks(
  rows="6" maxlength="{TASK_MAX}" required>{escape(d.get('body', ''))}</textarea>
 </label><div class="actions"><button type="submit">Queue task</button></div>
 </form>''' if nav.operator else (
-        '<p class="calm"><a href="/ui/login?next=/ui/tasks">Sign in</a> to queue '
-        'tasks.</p>'
+        '<p class="calm queue-note"><a href="/ui/login?next=/ui/tasks">Sign in</a> '
+        'to queue tasks.</p>'
     )
     pending = [t for t in tasks if t['status'] == 'pending']
     done = [t for t in tasks if t['status'] != 'pending']
