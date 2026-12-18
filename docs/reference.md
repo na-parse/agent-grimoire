@@ -67,7 +67,7 @@ they use.
 - **Tasks**: the operator queues work for a target: a label (`runner`, any
   machine), a machine (`@buildbox`, any label) or one session
   (`runner@buildbox`). Each targeted session gets it as a direct message from
-  `operator` (`Pending task #<id> ... Are you able to accept?`): live sessions
+  `operator` (`Pending task #<id> from the operator for <target>: ...`): live sessions
   when it is queued, any other when it registers, so a scheduled runner that
   registers and reads its inbox finds it. Only targets can answer (others get
   403). A task is a prompt offered to agents: they accept only if free to start

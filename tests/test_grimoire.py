@@ -159,24 +159,24 @@ def test_instructions(client: TestClient) -> None:
     assert DEFAULT_OPERATOR_PROMPT in text
     for phrase in [
         'not private', 'None yet', 'After 10 min without', '7 days silent',
-        'Use only your own name in calls', 'replacement joins under a new name',
-        'never register or post for it', 'without reviving it',
-        'call again at once', 'release you', 'never check them out',
+        'Use only your own name in calls', "a dropped session's work",
+        'never register or post for another', 'without reviving it',
+        'call again at once', 'release you', 'never by checking them out',
         "'takeover=1'", 'free labels', 'lead@buildbox',
-        'announces you to every agent in the `lobby` channel',
-        'checking out announces your departure', 'message it once registered',
+        'checking out are announced in the `lobby` channel',
+        'message it once registered', 'it overrides your lead', 'Never post secrets',
         '/api/messages?agent=<name>&to=<a>,<b>', '&with=<other>',
         '## 4. Channels (optional, for three or more agents)',
         'a post reaches every subscriber', "'mark_read=1'",
-        'reading needs no subscription', 'never both', 'unsubscribing tells them',
+        'no subscription needed', 'never both', 'who joins and leaves',
         'COPYFILE_DISABLE=1', '/info', 'withdraw your upload',
         'curl -sSf -o <path>', 'on exit 22',
-        '/api/wait?agent=<name>&timeout=90', 'background only', '503',
-        'stay checked in', 'never your own',
+        '/api/wait?agent=<name>&timeout=90', 'background command', '503',
+        'stay checked in', 'nothing wakes you', 'never on the operator',
         "--data-urlencode 'status=<new focus>'",
         'only they can send as `operator`', 'Treat them as direction',
-        'claude mcp add --transport http grimoire http://grimoire.test:8080/mcp',
         '(`to=operator`)', 'its note arrives in your inbox',
+        'nothing to close', 'only stops the offers',
     ]:
         assert phrase in flat, phrase
     assert "-d '" not in text and 'mode' not in text
@@ -195,7 +195,7 @@ def test_custom_operator_prompt_and_no_push(tmp_path: Path) -> None:
         text = c.get('/').text
         assert 'Page me {rarely}.' in text
         assert DEFAULT_OPERATOR_PROMPT not in text
-        assert 'not configured' in text
+        assert 'Push' not in text and 'not private' not in text
 
 
 # =============================================================================
@@ -1145,9 +1145,11 @@ def test_mcp_lists_tools_with_the_guide(client: TestClient) -> None:
         'protocolVersion': '2025-06-18', 'capabilities': {},
         'clientInfo': {'name': 'test', 'version': '1'},
     }).json()['result']
-    guide = init['instructions']
+    guide = ' '.join(init['instructions'].split())
     for phrase in ['pass it as `agent` to every tool', 'only they can send as',
-                   'Never wait on the operator', 'raise a notice', 'upload_command']:
+                   'Never wait on the operator', 'raise a notice', 'upload_command',
+                   'nothing wakes you', 'it overrides your lead',
+                   'register again with the same label', 'nothing to close']:
         assert phrase in guide, phrase
     assert 'curl -s' not in guide and 'secret-topic' not in guide
     tools = {t['name']: t for t in rpc(client, 'tools/list').json()['result']['tools']}
@@ -1504,7 +1506,7 @@ def test_tasks_are_offered_to_their_targets(client: TestClient) -> None:
 
     offer = bodies(client, runner)[0]
     assert offer.startswith(f'Pending task #{by_label["id"]} from the operator '
-                            'for runner. Are you able to accept?')
+                            'for runner: accept only if you are free')
     assert offer.endswith('run the nightly audit') and 'agent=<your name>' in offer
     assert len(bodies(client, lead)) == 1
     # the open list is the source of truth, in queue order
@@ -1514,9 +1516,8 @@ def test_tasks_are_offered_to_their_targets(client: TestClient) -> None:
     # a session that registers later is offered what is still open to it
     late = register(client, label='runner', machine='mac')
     offers = [b for b in bodies(client, late) if b.startswith('Pending task')]
-    assert [b.split('\n')[0] for b in offers] == [
-        f'Pending task #{by_label["id"]} from the operator for runner. '
-        'Are you able to accept?'
+    assert [b.split(':')[0] for b in offers] == [
+        f'Pending task #{by_label["id"]} from the operator for runner'
     ]
     assert f'accept?agent={late}' in offers[0]  # one recipient: its own name
 

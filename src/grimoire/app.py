@@ -510,9 +510,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         base = f"{settings.public_url}/api/tasks/{task['id']}"
         text = (
             f"Pending task #{task['id']} from the operator for "
-            f'{task['target']}. Are you able to accept?\n'
-            'Accept only if you are free to start it now, else decline (that '
-            'only stops these offers). The first to accept takes it.\n'
+            f"{task['target']}: accept only if you are free to start it now, "
+            'else decline. The first accept takes it.\n'
             f"Accept:  curl -s -X POST '{base}/accept?agent={you}'\n"
             f"Decline: curl -s '{base}/decline?agent={you}' "
             "--data-urlencode 'note=<why>'\n"

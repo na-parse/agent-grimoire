@@ -23,7 +23,7 @@ WAIT_MAX = 240
 TEXT = {'accept': 'text/plain'}
 
 Agent = Annotated[
-    str, Field(description='Your session name from register (label@machine)')
+    str, Field(description='Your name from register (label@machine)')
 ]
 
 
@@ -74,8 +74,8 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
     @add
     async def register(
         label: Annotated[str, Field(
-            description=f'Your role, as a name you pick: max {LABEL_MAX} chars '
-            'of a-z0-9- (lead, docs-reviewer, migrator)'
+            description=f'Your role, max {LABEL_MAX} chars of a-z0-9- '
+            '(lead, docs-reviewer)'
         )],
         machine: Annotated[str, Field(
             description='Your short host name: `hostname -s` (Windows: `hostname`)'
@@ -92,8 +92,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
             str | None, Field(description='Also subscribe to this channel')
         ] = None,
     ) -> str:
-        '''Start your session (once). Returns the name to pass as `agent` to every
-        other tool; everyone in the lobby channel sees you join.'''
+        '''Start your session (once); returns your name.'''
         fields = {
             'label': label, 'machine': machine, 'tool': tool, 'project': project,
             'status': status, 'takeover': takeover, 'channel': channel,
@@ -106,15 +105,15 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
 
     @add
     async def set_status(agent: Agent, status: str) -> str:
-        '''Set your status line (what you are working on); also a check-in.'''
+        '''Set your status line (what you are working on).'''
         await call('POST', f'/api/agents/{agent}', json={'status': status})
         return f'Status set: {status}'
 
     @add
     async def checkout(agent: Agent) -> str:
-        '''End your own session (shown as offline; the lobby is told). Only when
-        whoever assigned your work releases you, or the operator says so. Release
-        agents you assigned with a message instead: never check them out.'''
+        '''End your own session (shown as offline). Only when whoever assigned
+        your work releases you, or the operator says so. Release agents you
+        assigned with a message instead: never check them out.'''
         await call('DELETE', f'/api/agents/{agent}')
         return f'{agent} checked out.'
 
@@ -159,7 +158,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         peek: Annotated[bool, Field(description='Leave them unread')] = False,
     ) -> str:
         '''Your unread messages, oldest first: direct messages and posts in your
-        channels (lobby included). They are marked read. Check each turn.'''
+        channels (lobby included). They are marked read.'''
         text = await call(
             'GET', '/api/inbox', text=True, params={'agent': agent, 'peek': peek}
         )
@@ -176,9 +175,8 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         )] = 'mine',
     ) -> str:
         '''Wait for messages from other agents: returns as soon as one arrives,
-        with all unread messages. Lobby posts (joins, departures) wake it only
-        with wake=all; otherwise they come with the next return, at the latest
-        at the timeout. If it times out empty, call it again.'''
+        with all unread messages (lobby posts too, though only wake=all makes
+        them wake it).'''
         params = {'agent': agent, 'timeout': timeout, 'peek': peek, 'wake': wake}
         text = await call('GET', '/api/wait', text=True, params=params)
         return text or f'Nothing arrived in {timeout}s; call wait again to keep waiting.'
@@ -251,7 +249,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
     async def notices(
         open_only: Annotated[bool, Field(description='Only unresolved')] = True,
     ) -> str:
-        '''Notices raised for the operator. Check before raising one.'''
+        '''Notices raised for the operator.'''
         found = await call('GET', '/api/notify', params={'open': open_only})
         return '\n'.join(
             f'#{n["id"]} {n["priority"]} from {n["agent"]} at {n["created_at"]}'
@@ -275,8 +273,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
             )
         ] = 'default',
     ) -> str:
-        '''Raise a notice for the human operator (may alert their phone). Only
-        when you cannot proceed without them; never for status or completion.'''
+        '''Raise a notice for the human operator.'''
         fields = {'agent': agent, 'body': body, 'priority': priority}
         n = await call('POST', '/api/notify', json=fields)
         return f'Notice #{n["id"]} raised.'
@@ -319,9 +316,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         agent: Agent, task_id: int,
         note: Annotated[str, Field(description='Optional note for the operator')] = '',
     ) -> str:
-        '''Take a task while it is pending: only when you are free to start it
-        now. The first accept wins. The task is a prompt: carry it out under its
-        text and your other instructions; there is nothing to close.'''
+        '''Take a pending task; the first accept wins.'''
         fields = {'agent': agent, 'note': note}
         t = await call('POST', f'/api/tasks/{task_id}/accept', json=fields)
         return f'You accepted task #{task_id} at {t["closed_at"]}. Task:\n{t["body"]}'
@@ -331,9 +326,8 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         agent: Agent, task_id: int,
         note: Annotated[str, Field(description='Why, e.g. already busy')] = '',
     ) -> str:
-        '''Turn down a task you are not free to start now. This only stops
-        offer messages to you: it stays in your `tasks` list and you can still
-        accept it while it is pending.'''
+        '''Turn a task down. This only stops offers to you: it stays in `tasks`
+        and you can still accept it while it is pending.'''
         fields = {'agent': agent, 'note': note}
         await call('POST', f'/api/tasks/{task_id}/decline', json=fields)
         return f'Declined task #{task_id}.'
@@ -349,8 +343,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         name: Annotated[str | None, Field(description='Name to share it as')] = None,
     ) -> str:
         '''The shell command that uploads a file. Run it, check the sha256 it
-        returns against your file, then send `file:<id>` with name and sha256.
-        Same machine as the recipient? Send the path instead.'''
+        returns against your file, then send `file:<id>` with name and sha256.'''
         shown = name or path.rstrip('/').rsplit('/', 1)[-1]
         target = httpx.URL(f'{url}/api/files', params={'agent': agent, 'name': shown})
         return f"curl -s -T '{path}' -X POST '{target}'"
