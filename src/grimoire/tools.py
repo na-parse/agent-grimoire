@@ -8,12 +8,14 @@ in-process; pointed at a remote URL, the same tools could run as a local bridge.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Annotated, Any, Literal
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
+from starlette.requests import Request
 
 from .config import LABEL_MAX
 
@@ -21,6 +23,9 @@ from .config import LABEL_MAX
 # that is silent for 5 minutes
 WAIT_MAX = 240
 TEXT = {'accept': 'text/plain'}
+# The MCP client's own request while ``wait`` runs: the in-process API call never
+# sees that client hang up, so ``/api/wait`` checks this request too
+CLIENT: ContextVar[Request | None] = ContextVar('grimoire_mcp_client', default=None)
 
 Agent = Annotated[
     str, Field(description='Your name from register (label@machine)')
@@ -166,6 +171,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
 
     @add
     async def wait(
+        ctx: Context,
         agent: Agent,
         timeout: Annotated[int, Field(ge=1, le=WAIT_MAX)] = WAIT_MAX,
         peek: Annotated[bool, Field(description='Leave them unread')] = False,
@@ -178,6 +184,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         with all unread messages (lobby posts too, though only wake=all makes
         them wake it).'''
         params = {'agent': agent, 'timeout': timeout, 'peek': peek, 'wake': wake}
+        CLIENT.set(ctx.request_context.request)
         text = await call('GET', '/api/wait', text=True, params=params)
         return text or f'Nothing arrived in {timeout}s; call wait again to keep waiting.'
 

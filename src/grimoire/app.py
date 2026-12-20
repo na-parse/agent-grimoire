@@ -56,7 +56,7 @@ from .db import GrimoireDB
 from .files import FileStore
 from .instructions import NOTICE_MAX, render_instructions, render_mcp_instructions
 from .ntfy import NtfyNotifier
-from .tools import build_mcp
+from .tools import CLIENT, build_mcp
 from .ui import (
     FAVICON_SVG,
     Nav,
@@ -951,15 +951,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         A client that hangs up (e.g. its command was killed) is noticed within
         ``DISCONNECT_CHECK`` seconds: its messages stay unread and it stops showing
-        as listening.
+        as listening. For the MCP ``wait`` tool that client is the MCP caller,
+        not the in-process request the tool makes.
         '''
         require_agent(agent)
+        mcp_client = CLIENT.get()
+
+        async def hung_up() -> bool:
+            if await request.is_disconnected():
+                return True
+            return mcp_client is not None and await mcp_client.is_disconnected()
+
         deadline = time.monotonic() + timeout
         gone = woke = False
         try:
             with notifier.listen(agent):
                 while True:
-                    if await request.is_disconnected():
+                    if await hung_up():
                         gone = True
                         return Response(status_code=499)
                     if notifier.closing:
@@ -970,7 +978,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     remaining = deadline - time.monotonic()
                     if pending and woke:
                         await asyncio.sleep(BATCH_DELAY)
-                        if await request.is_disconnected():
+                        if await hung_up():
                             gone = True
                             return Response(status_code=499)
                     if pending or remaining <= 0:

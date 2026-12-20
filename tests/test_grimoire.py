@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import hashlib
 import itertools
+import json
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
@@ -1253,6 +1254,70 @@ def test_mcp_wait_wakes_on_new_message(settings: Settings) -> None:
             return r.json()['result']['content'][0]['text']
 
     assert 'wake' in asyncio.run(scenario())
+
+
+def test_mcp_wait_leaves_messages_unread_when_client_hangs_up(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grimoire_app, 'DISCONNECT_CHECK', 0.05)
+
+    async def scenario() -> tuple[list[dict[str, Any]], str, float]:
+        app = create_app(settings)
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=transport, base_url='http://t') as c,
+        ):
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()
+            B = B['name']
+            await c.get('/api/inbox', params={'agent': B})
+            body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                'name': 'wait', 'arguments': {'agent': B, 'timeout': 3}}}
+            events = iter([{'type': 'http.request', 'body': json.dumps(body).encode(),
+                            'more_body': False}])
+            hung_up = asyncio.Event()
+
+            async def receive() -> dict[str, Any]:
+                # the request, then nothing until the client is gone (like uvicorn)
+                if (event := next(events, None)) is not None:
+                    return event
+                await hung_up.wait()
+                return {'type': 'http.disconnect'}
+
+            async def send(message: dict[str, Any]) -> None:
+                pass
+
+            headers = [(k.lower().encode(), v.encode()) for k, v in MCP_HEADERS.items()]
+            scope = {
+                'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                'method': 'POST', 'scheme': 'http', 'path': '/mcp',
+                'raw_path': b'/mcp', 'root_path': '', 'query_string': b'',
+                'headers': [(b'host', b't'), (b'content-type', b'application/json'),
+                            *headers],
+                'client': ('127.0.0.1', 1), 'server': ('t', 80),
+            }
+
+            async def deliver_late() -> None:
+                # the session drops mid-wait; a message comes while it reconnects
+                await asyncio.sleep(0.2)
+                hung_up.set()
+                await asyncio.sleep(0.2)
+                await c.post('/api/messages', json={'agent': A, 'body': 'for B',
+                                                    'to': [B]})
+
+            start = time.monotonic()
+            await asyncio.wait_for(
+                asyncio.gather(app(scope, receive, send), deliver_late()), 10
+            )
+            elapsed = time.monotonic() - start
+            states = {a['name']: a['state'] for a in (await c.get('/api/agents')).json()}
+            return app.state.db.inbox(B, peek=True), states[B], elapsed
+
+    unread, state, elapsed = asyncio.run(scenario())
+    assert [m['body'] for m in unread] == ['for B']
+    assert state != 'listening' and elapsed < 2  # the tool's wait ended too
 
 
 def test_mcp_notices_and_files(client: TestClient, ab: tuple[str, str]) -> None:
