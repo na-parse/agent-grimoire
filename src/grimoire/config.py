@@ -92,6 +92,9 @@ class FilesConfig:
         return self.retention_days * 86400
 
 
+LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR')
+
+
 @dataclass(frozen=True)
 class Settings:
     '''Top-level Grimoire settings.'''
@@ -105,11 +108,18 @@ class Settings:
     ntfy: NtfyConfig = NtfyConfig()
     presence: PresenceConfig = PresenceConfig()
     files: FilesConfig = FilesConfig()
+    # server log level: DEBUG, INFO, WARNING or ERROR
+    log_level: str = 'INFO'
 
     @property
     def files_dir(self) -> Path:
         '''File store root, next to the database.'''
         return self.db_path.parent / 'files'
+
+    @property
+    def logs_dir(self) -> Path:
+        '''Server log directory, next to the database.'''
+        return self.db_path.parent / 'logs'
 
 
 # =============================================================================
@@ -137,6 +147,7 @@ def load_settings() -> Settings:
     default prompt is used.
     '''
     env = os.environ.get
+    level = env('GRIMOIRE_LOG_LEVEL', '').strip().upper()
     return Settings(
         public_url=env('GRIMOIRE_PUBLIC_URL', 'http://localhost:8080').rstrip('/'),
         db_path=Path(env('GRIMOIRE_DB', 'data/grimoire.db')),
@@ -159,4 +170,5 @@ def load_settings() -> Settings:
             large_hours=_clamp(env('GRIMOIRE_FILES_LARGE_HOURS'), 24, 1, 8760),
             huge_hours=_clamp(env('GRIMOIRE_FILES_HUGE_HOURS'), 2, 1, 8760),
         ),
+        log_level=level if level in LOG_LEVELS else 'INFO',
     )

@@ -8,19 +8,28 @@ in-process; pointed at a remote URL, the same tools could run as a local bridge.
 
 from __future__ import annotations
 
+import logging
+import time
+from contextvars import ContextVar
 from typing import Annotated, Any, Literal
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
+from starlette.requests import Request
 
 from .config import LABEL_MAX
+
+log = logging.getLogger(__name__)
 
 # A wait returns within this many seconds: Claude Code drops a remote tool call
 # that is silent for 5 minutes
 WAIT_MAX = 240
 TEXT = {'accept': 'text/plain'}
+# The MCP client's own request while ``wait`` runs: the in-process API call never
+# sees that client hang up, so ``/api/wait`` checks this request too
+CLIENT: ContextVar[Request | None] = ContextVar('grimoire_mcp_client', default=None)
 
 Agent = Annotated[
     str, Field(description='Your name from register (label@machine)')
@@ -56,8 +65,18 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
     async def call(
         method: str, path: str, text: bool = False, **kwargs: Any
     ) -> Any:
-        '''Call the API; an error status becomes a tool error with its message.'''
+        '''Call the API; an error status becomes a tool error with its message.
+
+        One log line per call (the in-process request has no access log): the
+        calling session and the result, never the arguments' text.
+        '''
+        start = time.monotonic()
         r = await api.request(method, path, headers=TEXT if text else None, **kwargs)
+        fields = kwargs.get('params') or kwargs.get('json') or {}
+        who = f' agent={fields["agent"]}' if fields.get('agent') else ''
+        error = f': {_detail(r)}' if r.status_code >= 400 and r.content else ''
+        log.info('mcp %s %s%s -> %d%s (%.1fs)', method, path, who, r.status_code,
+                 error, time.monotonic() - start)
         if r.status_code >= 400:
             raise ToolError(_detail(r))
         return r.text if text else r.json()
@@ -166,6 +185,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
 
     @add
     async def wait(
+        ctx: Context,
         agent: Agent,
         timeout: Annotated[int, Field(ge=1, le=WAIT_MAX)] = WAIT_MAX,
         peek: Annotated[bool, Field(description='Leave them unread')] = False,
@@ -178,6 +198,7 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
         with all unread messages (lobby posts too, though only wake=all makes
         them wake it).'''
         params = {'agent': agent, 'timeout': timeout, 'peek': peek, 'wake': wake}
+        CLIENT.set(ctx.request_context.request)
         text = await call('GET', '/api/wait', text=True, params=params)
         return text or f'Nothing arrived in {timeout}s; call wait again to keep waiting.'
 

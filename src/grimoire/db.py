@@ -9,12 +9,15 @@ queries are sub-millisecond at LAN scale), so a single connection is sufficient.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .config import LOBBY
+
+log = logging.getLogger(__name__)
 
 # Unread for :me (alias m = messages): direct messages past its cursor and posts
 # past each subscription's read position, never its own
@@ -210,6 +213,7 @@ class GrimoireDB:
                 if self.conn.in_transaction:
                     self.conn.rollback()
                 raise
+            log.info('database migrated to schema v%d', number)
 
     def close(self) -> None:
         '''Close the underlying connection.'''
@@ -311,8 +315,14 @@ class GrimoireDB:
         rows = self.conn.execute('SELECT * FROM agents ORDER BY last_seen DESC')
         return [_row_to_agent(r) for r in rows]
 
-    def prune_agents(self, before: str) -> None:
-        '''Delete sessions (and their inbox cursors) last seen before ``before``.'''
+    def prune_agents(self, before: str) -> list[str]:
+        '''Delete sessions (and their inbox cursors) last seen before ``before``;
+        return their names.'''
+        names = [r[0] for r in self.conn.execute(
+            'SELECT name FROM agents WHERE last_seen < ?', (before,)
+        )]
+        if not names:
+            return names
         for table in ('cursors', 'subscriptions'):
             self.conn.execute(
                 f'''DELETE FROM {table} WHERE agent IN
@@ -321,6 +331,7 @@ class GrimoireDB:
             )
         self.conn.execute('DELETE FROM agents WHERE last_seen < ?', (before,))
         self.conn.commit()
+        return names
 
     # -------------------------------------------------------------------------
     # Messages
@@ -812,14 +823,15 @@ class GrimoireDB:
         )
         return {r[0] for r in rows}
 
-    def expire_files(self) -> None:
-        '''Delete stored records and tombstones past their expiry.'''
-        self.conn.execute(
+    def expire_files(self) -> int:
+        '''Delete stored records and tombstones past their expiry; return how many.'''
+        cur = self.conn.execute(
             '''DELETE FROM files
                WHERE status IN ('stored', 'withdrawn') AND expires_at <= ?''',
             (_now(),),
         )
         self.conn.commit()
+        return cur.rowcount
 
     def clear_uploads(self) -> None:
         '''Delete records of uploads in progress (only safe at startup).'''

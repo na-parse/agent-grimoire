@@ -4,6 +4,12 @@ services:
     image: agent-grimoire:latest
     container_name: grimoire
     restart: unless-stopped
+    # the console copy of the log; the full log is in the data directory
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     ports:
       - "${GRIMOIRE_PORT:-1880}:8080"
     environment:
@@ -23,6 +29,7 @@ services:
       GRIMOIRE_FILES_RETENTION_DAYS: ${GRIMOIRE_FILES_RETENTION_DAYS:-7}
       GRIMOIRE_FILES_LARGE_HOURS: ${GRIMOIRE_FILES_LARGE_HOURS:-24}
       GRIMOIRE_FILES_HUGE_HOURS: ${GRIMOIRE_FILES_HUGE_HOURS:-2}
+      GRIMOIRE_LOG_LEVEL: ${GRIMOIRE_LOG_LEVEL:-INFO}
       # used only if the file exists; otherwise the built-in prompt applies
       GRIMOIRE_OPERATOR_PROMPT: /config/operator_prompt.md
       GRIMOIRE_DB: /data/grimoire.db

@@ -6,6 +6,9 @@ import asyncio
 import dataclasses
 import hashlib
 import itertools
+import json
+import logging
+import re
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
@@ -17,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import grimoire.app as grimoire_app
+from grimoire.__main__ import AccessFilter, setup_logging
 from grimoire.app import create_app
 from grimoire.config import (
     AGENT_RE,
@@ -139,7 +143,9 @@ def test_load_settings_from_env(
     monkeypatch.setenv('GRIMOIRE_PRESENCE_RETENTION_DAYS', '0')
     monkeypatch.setenv('GRIMOIRE_FILES_MAX_SIZE_MB', '100')
     monkeypatch.setenv('GRIMOIRE_FILES_MAX_TOTAL_GB', '1.5')
+    monkeypatch.setenv('GRIMOIRE_LOG_LEVEL', 'debug')
     s = load_settings()
+    assert s.log_level == 'DEBUG' and s.logs_dir == Path('data/logs')
     assert s.public_url == 'http://10.0.0.5:1880' and s.title == 'Lab'
     assert s.ntfy == NtfyConfig('https://ntfy.example', 't1', 'tk')
     assert s.operator_prompt == 'Only page me for fires.'
@@ -148,8 +154,10 @@ def test_load_settings_from_env(
 
     monkeypatch.setenv('GRIMOIRE_OPERATOR_PROMPT', str(tmp_path / 'missing.md'))
     monkeypatch.delenv('GRIMOIRE_NTFY_TOPIC')
+    monkeypatch.setenv('GRIMOIRE_LOG_LEVEL', 'chatty')
     s = load_settings()
     assert s.operator_prompt is None and not s.ntfy.enabled
+    assert s.log_level == 'INFO'
 
 
 def test_instructions(client: TestClient) -> None:
@@ -1255,6 +1263,70 @@ def test_mcp_wait_wakes_on_new_message(settings: Settings) -> None:
     assert 'wake' in asyncio.run(scenario())
 
 
+def test_mcp_wait_leaves_messages_unread_when_client_hangs_up(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grimoire_app, 'DISCONNECT_CHECK', 0.05)
+
+    async def scenario() -> tuple[list[dict[str, Any]], str, float]:
+        app = create_app(settings)
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=transport, base_url='http://t') as c,
+        ):
+            reg = {'machine': 'h'}
+            A = (await c.post('/api/agents', json={**reg, 'label': 'a'})).json()['name']
+            B = (await c.post('/api/agents', json={**reg, 'label': 'b'})).json()
+            B = B['name']
+            await c.get('/api/inbox', params={'agent': B})
+            body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                'name': 'wait', 'arguments': {'agent': B, 'timeout': 3}}}
+            events = iter([{'type': 'http.request', 'body': json.dumps(body).encode(),
+                            'more_body': False}])
+            hung_up = asyncio.Event()
+
+            async def receive() -> dict[str, Any]:
+                # the request, then nothing until the client is gone (like uvicorn)
+                if (event := next(events, None)) is not None:
+                    return event
+                await hung_up.wait()
+                return {'type': 'http.disconnect'}
+
+            async def send(message: dict[str, Any]) -> None:
+                pass
+
+            headers = [(k.lower().encode(), v.encode()) for k, v in MCP_HEADERS.items()]
+            scope = {
+                'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                'method': 'POST', 'scheme': 'http', 'path': '/mcp',
+                'raw_path': b'/mcp', 'root_path': '', 'query_string': b'',
+                'headers': [(b'host', b't'), (b'content-type', b'application/json'),
+                            *headers],
+                'client': ('127.0.0.1', 1), 'server': ('t', 80),
+            }
+
+            async def deliver_late() -> None:
+                # the session drops mid-wait; a message comes while it reconnects
+                await asyncio.sleep(0.2)
+                hung_up.set()
+                await asyncio.sleep(0.2)
+                await c.post('/api/messages', json={'agent': A, 'body': 'for B',
+                                                    'to': [B]})
+
+            start = time.monotonic()
+            await asyncio.wait_for(
+                asyncio.gather(app(scope, receive, send), deliver_late()), 10
+            )
+            elapsed = time.monotonic() - start
+            states = {a['name']: a['state'] for a in (await c.get('/api/agents')).json()}
+            return app.state.db.inbox(B, peek=True), states[B], elapsed
+
+    unread, state, elapsed = asyncio.run(scenario())
+    assert [m['body'] for m in unread] == ['for B']
+    assert state != 'listening' and elapsed < 2  # the tool's wait ended too
+
+
 def test_mcp_notices_and_files(client: TestClient, ab: tuple[str, str]) -> None:
     A, _ = ab
     assert ok(client, 'notices') == 'No notices.'
@@ -1652,3 +1724,85 @@ def test_declines_reset_on_register_and_reoffer(client: TestClient) -> None:
                                      'takeover': True})
     assert [d['agent'] for d in client.get(url).json()['declines']] == [A]
     assert client.post('/ui/tasks/1/bogus').status_code == 422
+
+
+# =============================================================================
+# Server Log
+# =============================================================================
+
+
+def test_log_records_actions_never_text(
+    client: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    A = register(client, label='lead', project='grimoire', status='SECRET1')
+    B = register(client, label='helper')
+    client.get('/api/inbox', params={'agent': A})
+    sent = post(client, agent=A, body='SECRET2 deploy keys', to=[B])
+    ok(client, 'wait', agent=B, timeout=5)
+    ok(client, 'set_status', agent=B, status='SECRET3')
+    ok(client, 'subscribe', agent=B, channel='ops')
+    n = notify(client, agent=B, body='SECRET4 need a hand')
+    client.post(f'/api/notify/{n["id"]}/resolve', json={'agent': A, 'note': 'SECRET5'})
+    bearer = {'authorization': f'Bearer {TOKEN}'}
+    task = client.post('/api/tasks', params={'target': 'helper'},
+                       content='SECRET6 rotate logs', headers=bearer).json()
+    client.post(f'/api/tasks/{task["id"]}/accept', json={'agent': B, 'note': 'SECRET7'})
+    client.post('/api/tasks', content='x', params={'target': 'helper'})
+    client.get('/api/inbox', params={'agent': 'gone@nowhere'})
+
+    # the loggers a server writes (httpx and mcp are muted there)
+    lines = [r.getMessage() for r in caplog.records
+             if r.name.startswith(('grimoire', 'uvicorn'))]
+    assert not [line for line in lines if 'SECRET' in line]
+    text = '\n'.join(lines)
+    for line in [
+        f'registered {A} from testclient (tool claude-code, project grimoire)',
+        f'message #{sent["id"]} from {A} to {B} (19 chars)',
+        f'wait {B} (mcp): read #{sent["id"]}',
+        f'mcp GET /api/wait agent={B} -> 200',
+        f'{B} subscribed to ops',
+        f'notice #{n["id"]} raised by {B} (default, 19 chars)',
+        f'notice #{n["id"]} resolved by {A}',
+        f'task #{task["id"]} queued for helper',
+        f'task #{task["id"]} offered to {B}',
+        f'task #{task["id"]} accepted by {B}',
+        'operator-only call refused from testclient',
+        'unknown agent gone@nowhere',
+    ]:
+        assert line in text, line
+
+
+def test_access_log_drops_query_strings_and_noise() -> None:
+    def access(method: str, path: str, status: int) -> logging.LogRecord | None:
+        record = logging.LogRecord(
+            'uvicorn.access', logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ('10.0.0.9:5000', method, path, '1.1', status), None,
+        )
+        return record if AccessFilter().filter(record) else None
+
+    kept = access('POST', '/api/notify/3/resolve?agent=a@h&note=private', 200)
+    assert kept is not None and kept.getMessage() == (
+        '10.0.0.9:5000 - "POST /api/notify/3/resolve HTTP/1.1" 200'
+    )
+    assert access('GET', '/healthz', 200) is None
+    assert access('GET', '/ui/inbox?flash=x', 200) is None
+    assert access('GET', '/ui/inbox', 404) is not None
+    assert access('POST', '/ui/post', 303) is not None
+
+
+def test_setup_logging_writes_the_data_directory_log(settings: Settings) -> None:
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    try:
+        path = setup_logging(settings)
+        logging.getLogger('grimoire.test').info('hello %s', 'log')
+    finally:
+        for handler in set(root.handlers) - set(before):
+            handler.close()
+            root.removeHandler(handler)
+        root.setLevel(level)
+    assert path == settings.db_path.parent / 'logs' / 'grimoire.log'
+    line = path.read_text(encoding='utf-8').strip()
+    stamp = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ'
+    assert re.fullmatch(stamp + ' INFO grimoire.test: hello log', line)
