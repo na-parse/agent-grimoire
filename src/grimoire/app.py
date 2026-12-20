@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import string
@@ -70,6 +71,8 @@ from .ui import (
     render_tasks,
 )
 
+log = logging.getLogger(__name__)
+
 Priority = Literal['min', 'low', 'default', 'high', 'urgent']
 MAX_WAIT = 300.0
 # open waits check this often whether their client has gone
@@ -115,6 +118,25 @@ def _token(length: int) -> str:
 def _names(csv: str) -> list[str]:
     '''Split a comma-separated name list from a query string.'''
     return [n.strip() for n in csv.split(',') if n.strip()]
+
+
+def _where(msg: dict[str, Any]) -> str:
+    '''Where a message went, for the log: ``channel <name>`` or ``to <names>``.'''
+    if msg['channel']:
+        return f"channel {msg['channel']}"
+    return f"to {','.join(msg['recipients'])}"
+
+
+def _ids(msgs: list[dict[str, Any]]) -> str:
+    '''Message ids for the log (a range past a few).'''
+    if len(msgs) > 5:
+        return f"#{msgs[0]['id']}..#{msgs[-1]['id']} ({len(msgs)})"
+    return ','.join(f"#{m['id']}" for m in msgs)
+
+
+def _client(request: Request) -> str:
+    '''The caller's address, for the log.'''
+    return request.client.host if request.client else '?'
 
 
 def _as_text(msgs: list[dict[str, Any]]) -> str:
@@ -483,6 +505,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def post(agent: str, body: str, **fields: Any) -> dict[str, Any]:
         '''Shared post path: persist and wake long-polling waiters.'''
         msg = db.add_message(agent, body, **fields)
+        log.info('message #%d from %s %s (%d chars)', msg['id'], agent, _where(msg),
+                 len(body))
         await notifier.bump()
         return msg
 
@@ -499,6 +523,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         '''Subscribe ``name``; a new subscription is announced to the others.'''
         added = db.subscribe(name, channel, mark_read)
         if added and channel != LOBBY:
+            log.info('%s subscribed to %s', name, channel)
             await announce(name, 'subscribed', channel)
         return added
 
@@ -517,6 +542,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "--data-urlencode 'note=<why>'\n"
             '(MCP: accept_task / decline_task)\n\n'
         )
+        log.info('task #%d offered to %s', task['id'], ', '.join(names))
         await post(OPERATOR, text + task['body'], recipients=names)
 
     async def offer_live(task: dict[str, Any]) -> dict[str, Any]:
@@ -531,13 +557,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     async def queue_task(t: TaskIn) -> dict[str, Any]:
         '''Queue a task and offer it to the live sessions it targets.'''
-        return await offer_live(db.add_task(t.body, *_split_target(t.target)))
+        task = db.add_task(t.body, *_split_target(t.target))
+        log.info('task #%d queued for %s', task['id'], task['target'])
+        return await offer_live(task)
 
     async def cancel_task(task_id: int) -> dict[str, Any]:
         '''Cancel a pending task as the operator (409 if already closed).'''
         find_task(task_id)  # 404 before 409
         if not db.close_task(task_id, 'cancelled', OPERATOR):
             raise HTTPException(409, closed(find_task(task_id)))
+        log.info('task #%d cancelled by the operator', task_id)
         return find_task(task_id)
 
     async def reoffer_task(task_id: int) -> dict[str, Any]:
@@ -546,12 +575,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if find_task(task_id)['status'] != 'pending':
             raise HTTPException(409, closed(find_task(task_id)))
         db.clear_declines(task_id=task_id)
+        log.info('task #%d declines cleared by the operator', task_id)
         return await offer_live(find_task(task_id))
 
     def collect_files() -> None:
         '''Delete expired file records, then blobs no record references.'''
-        db.expire_files()
-        store.remove_orphans(db.stored_hashes())
+        expired = db.expire_files()
+        removed = store.remove_orphans(db.stored_hashes())
+        if expired or removed:
+            log.info('file gc: %d records expired, %d blobs removed', expired, removed)
 
     async def files_gc() -> None:
         '''Background garbage collection loop (runs for the app's lifetime).'''
@@ -567,8 +599,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         collect_files()
         gc = asyncio.create_task(files_gc())
         app.state.loop = asyncio.get_running_loop()
+        log.info(
+            'started: %s, database %s, ntfy push %s, operator sign-in %s',
+            settings.public_url, settings.db_path,
+            'on' if settings.ntfy.enabled else 'off',
+            'on' if settings.operator_token else 'off',
+        )
         async with mcp.session_manager.run():
             yield
+        log.info('stopped')
         gc.cancel()
         await api.aclose()
         await ntfy.aclose()
@@ -605,6 +644,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cookie = request.cookies.get(SESSION_COOKIE, '')
         return hmac.compare_digest(cookie.encode(), session_key().encode())
 
+    def require_operator(request: Request) -> None:
+        '''403 unless the request comes from the operator.'''
+        if not is_operator(request):
+            log.warning('operator-only call refused from %s', _client(request))
+            raise HTTPException(403, OPERATOR_ONLY)
+
     def sign_in_first(back: str = '/ui') -> Response:
         '''Send a signed-out browser to the sign-in page, then back.'''
         query = f'next={quote(back)}&flash={quote(SIGN_IN_FIRST)}'
@@ -615,6 +660,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not AGENT_RE.match(name):
             raise HTTPException(422, BAD_NAME)
         if db.get_agent(name) is None:
+            log.info('unknown agent %s (pruned or never registered)', name)
             raise HTTPException(
                 404, f'unknown agent {name!r}; register with POST /api/agents'
             )
@@ -865,6 +911,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if channel == LOBBY:
             raise HTTPException(422, f'every session stays subscribed to {LOBBY}')
         if db.unsubscribe(agent, channel):
+            log.info('%s unsubscribed from %s', agent, channel)
             await announce(agent, 'unsubscribed', channel)
         return {'channel': channel, 'agent': agent, 'subscribed': False}
 
@@ -886,9 +933,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Body: JSON ``RegisterIn`` or the same fields as form data.
         '''
         r = await parse_fields(request, RegisterIn)
-        db.prune_agents(_ago(presence.retention_days * 86400))
-        name, takeover = claim_name(r)
+        pruned = db.prune_agents(_ago(presence.retention_days * 86400))
+        if pruned:
+            log.info('pruned sessions silent for %g days: %s',
+                     presence.retention_days, ', '.join(pruned))
+        try:
+            name, takeover = claim_name(r)
+        except HTTPException as exc:
+            log.info('register refused: %s', exc.detail)
+            raise
         db.register_agent(name, r.machine, r.project, r.tool, r.status, r.meta, takeover)
+        log.info('%s %s from %s (tool %s, project %s)',
+                 'took over' if takeover else 'registered', name, _client(request),
+                 r.tool or '-', r.project or '-')
         # every session is in the lobby, where joins and departures are announced
         await join_channel(name, LOBBY, mark_read=True)
         about = ', '.join(v for v in (r.project, r.tool) if v)
@@ -927,13 +984,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         before = db.get_agent(name)
         require_agent(name)
         if before is not None and not before['offline_at']:
+            log.info('%s checked out', name)
             await announce(name, 'checked out')
         return show(db.checkout_agent(name))
 
     @app.get('/api/inbox')
     async def inbox(request: Request, agent: str, peek: bool = False) -> Any:
         '''Unread messages addressed to ``agent`` (marked read unless ``peek``).'''
-        return reply(request, db.inbox(require_agent(agent), peek=peek))
+        msgs = db.inbox(require_agent(agent), peek=peek)
+        if msgs and not peek:
+            log.info('inbox %s: read %s', agent, _ids(msgs))
+        return reply(request, msgs)
 
     @app.get('/api/wait')
     async def wait(
@@ -962,16 +1023,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return True
             return mcp_client is not None and await mcp_client.is_disconnected()
 
-        deadline = time.monotonic() + timeout
+        start = time.monotonic()
+        deadline = start + timeout
+        via = 'mcp' if mcp_client is not None else 'http'
+
+        def ended(outcome: str) -> None:
+            log.info('wait %s (%s): %s after %.1fs', agent, via, outcome,
+                     time.monotonic() - start)
+
         gone = woke = False
         try:
             with notifier.listen(agent):
                 while True:
                     if await hung_up():
                         gone = True
+                        ended('client gone, messages left unread')
                         return Response(status_code=499)
                     if notifier.closing:
                         # messages stay unread for the next call
+                        ended('server restarting')
                         raise HTTPException(503, 'server restarting; call again shortly')
                     seen = notifier.version
                     pending = db.has_unread(agent, lobby=wake == 'all')
@@ -980,9 +1050,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await asyncio.sleep(BATCH_DELAY)
                         if await hung_up():
                             gone = True
+                            ended('client gone, messages left unread')
                             return Response(status_code=499)
                     if pending or remaining <= 0:
-                        return reply(request, db.inbox(agent, peek=peek))
+                        msgs = db.inbox(agent, peek=peek)
+                        verb = 'peeked' if peek else 'read'
+                        ended(f'{verb} {_ids(msgs)}' if msgs else 'nothing arrived')
+                        return reply(request, msgs)
                     await notifier.wait_change(seen, min(remaining, DISCONNECT_CHECK))
                     woke = notifier.version != seen
         finally:
@@ -1019,9 +1093,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if declared <= 0:
             raise HTTPException(422, 'file is empty')
         if declared > limits.max_size:
+            log.info('upload by %s refused: %d bytes over the size cap', agent, declared)
             raise HTTPException(413, f'file exceeds {limits.max_size} bytes')
         over_quota = limits.max_total and db.files_usage() + declared > limits.max_total
         if over_quota or not store.has_room(declared):
+            log.warning('upload by %s refused: file store full (%d bytes, %s)',
+                        agent, declared, 'quota' if over_quota else 'disk space')
             raise HTTPException(507, 'file store is full; try again later')
         file_id = new_file_id()
         db.add_upload(file_id, agent, name, declared)
@@ -1032,11 +1109,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if isinstance(exc, OverflowError):
                 raise HTTPException(413, 'body is larger than content-length') from exc
             if isinstance(exc, ClientDisconnect):
-                # cancelled upload: cleaned up above, nothing to log
+                # cancelled upload: cleaned up above
+                log.info('upload %s by %s interrupted', file_id, agent)
                 raise HTTPException(400, 'upload interrupted') from exc
             raise
         store.commit(file_id, sha256)
-        return show_file(db.store_file(file_id, sha256, size, limits.ttl(size)))
+        record = db.store_file(file_id, sha256, size, limits.ttl(size))
+        log.info('file %s uploaded by %s (%d bytes, sha256 %s..., expires %s)',
+                 file_id, agent, size, sha256[:12], record['expires_at'])
+        return show_file(record)
 
     @app.get('/api/files')
     async def list_files(
@@ -1073,6 +1154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if record['agent'] != agent:
             raise HTTPException(403, f'only {record["agent"]} can delete this file')
         db.withdraw_file(record['id'])
+        log.info('file %s withdrawn by %s', record['id'], agent)
         if record['sha256'] not in db.stored_hashes():
             store.blob_path(record['sha256']).unlink(missing_ok=True)
         return {**record, 'status': 'withdrawn'}
@@ -1104,6 +1186,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         n = await parse_body(request, NoticeIn, agent=agent, priority=priority)
         require_agent(n.agent)
         notice = db.add_notice(n.agent, n.body, n.priority)
+        log.info('notice #%d raised by %s (%s, %d chars)', notice['id'], n.agent,
+                 n.priority, len(n.body))
         ntfy.publish_later(notice)
         return notice
 
@@ -1121,9 +1205,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         r = await parse_fields(request, ResolveIn)
         require_agent(r.agent)
         try:
-            return db.resolve_notice(notice_id, r.agent, r.note)
+            notice = db.resolve_notice(notice_id, r.agent, r.note)
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
+        log.info('notice #%d resolved by %s', notice_id, r.agent)
+        return notice
 
     # -------------------------------------------------------------------------
     # Tasks - queued by the operator, accepted or declined by the sessions
@@ -1138,8 +1224,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         Body: the task as plain text with ``target`` in the query, or a JSON
         ``TaskIn``. ``offered`` lists the live sessions messaged now.
         '''
-        if not is_operator(request):
-            raise HTTPException(403, OPERATOR_ONLY)
+        require_operator(request)
         return await queue_task(await parse_body(request, TaskIn, target=target))
 
     @app.get('/api/tasks')
@@ -1168,7 +1253,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         require_agent(a.agent)
         answerable(task_id, a.agent)
         if not db.close_task(task_id, 'accepted', a.agent):
+            log.info('task #%d accept by %s too late', task_id, a.agent)
             raise HTTPException(409, closed(find_task(task_id)))
+        log.info('task #%d accepted by %s', task_id, a.agent)
         note = f': {a.note}' if a.note else '.'
         await post(a.agent, f'Accepted task #{task_id}{note}', recipients=[OPERATOR])
         return find_task(task_id)
@@ -1183,6 +1270,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         require_agent(d.agent)
         answerable(task_id, d.agent)
         db.decline_task(task_id, d.agent, d.note)
+        log.info('task #%d declined by %s', task_id, d.agent)
         note = f': {d.note}' if d.note else '.'
         await post(d.agent, f'Declined task #{task_id}{note}', recipients=[OPERATOR])
         return find_task(task_id)
@@ -1190,16 +1278,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete('/api/tasks/{task_id}')
     async def delete_task(task_id: int, request: Request) -> dict[str, Any]:
         '''Cancel a pending task (operator token only).'''
-        if not is_operator(request):
-            raise HTTPException(403, OPERATOR_ONLY)
+        require_operator(request)
         return await cancel_task(task_id)
 
     @app.post('/api/tasks/{task_id}/offer')
     async def offer_task(task_id: int, request: Request) -> dict[str, Any]:
         '''Offer a pending task again (operator token only): its declines are
         forgotten and its live targets get the offer; ``offered`` lists them.'''
-        if not is_operator(request):
-            raise HTTPException(403, OPERATOR_ONLY)
+        require_operator(request)
         return await reoffer_task(task_id)
 
     # -------------------------------------------------------------------------
@@ -1378,10 +1464,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not token or not hmac.compare_digest(
             form.get('token', '').encode(), token.encode()
         ):
+            log.warning('operator sign-in failed from %s', _client(request))
             page = render_login(
                 settings.title, nav(request), bool(token), back, 'wrong token'
             )
             return HTMLResponse(page, status_code=401)
+        log.info('operator signed in from %s', _client(request))
         response = RedirectResponse(back, status_code=303)
         # lax: links from elsewhere (an ntfy alert) arrive signed in, while forms
         # posted from other sites never carry the cookie
@@ -1407,6 +1495,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if before is None:
             raise HTTPException(404, f'notice {notice_id} not found')
         db.resolve_notice(notice_id, OPERATOR, note)
+        log.info('notice #%d resolved by the operator', notice_id)
         if not before['resolved_at'] and db.get_agent(before['agent']):
             text = f'Your notice #{notice_id} was resolved by the operator'
             await post(

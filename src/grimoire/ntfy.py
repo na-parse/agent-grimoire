@@ -64,6 +64,8 @@ class NtfyNotifier:
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             log.warning('ntfy publish failed for notice %s: %s', notice['id'], exc)
+        else:
+            log.info('ntfy pushed notice #%s', notice['id'])
 
     def publish_later(self, notice: dict[str, Any]) -> None:
         '''Fire-and-forget publish so API calls never wait on ntfy.'''

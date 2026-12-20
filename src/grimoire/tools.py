@@ -8,6 +8,8 @@ in-process; pointed at a remote URL, the same tools could run as a local bridge.
 
 from __future__ import annotations
 
+import logging
+import time
 from contextvars import ContextVar
 from typing import Annotated, Any, Literal
 
@@ -18,6 +20,8 @@ from pydantic import Field
 from starlette.requests import Request
 
 from .config import LABEL_MAX
+
+log = logging.getLogger(__name__)
 
 # A wait returns within this many seconds: Claude Code drops a remote tool call
 # that is silent for 5 minutes
@@ -61,8 +65,18 @@ def build_mcp(api: httpx.AsyncClient, url: str, instructions: str) -> MCPServer:
     async def call(
         method: str, path: str, text: bool = False, **kwargs: Any
     ) -> Any:
-        '''Call the API; an error status becomes a tool error with its message.'''
+        '''Call the API; an error status becomes a tool error with its message.
+
+        One log line per call (the in-process request has no access log): the
+        calling session and the result, never the arguments' text.
+        '''
+        start = time.monotonic()
         r = await api.request(method, path, headers=TEXT if text else None, **kwargs)
+        fields = kwargs.get('params') or kwargs.get('json') or {}
+        who = f' agent={fields["agent"]}' if fields.get('agent') else ''
+        error = f': {_detail(r)}' if r.status_code >= 400 and r.content else ''
+        log.info('mcp %s %s%s -> %d%s (%.1fs)', method, path, who, r.status_code,
+                 error, time.monotonic() - start)
         if r.status_code >= 400:
             raise ToolError(_detail(r))
         return r.text if text else r.json()
